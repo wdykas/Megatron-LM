@@ -229,6 +229,11 @@ class DynamicBatchControllerStepResult:
     output: Optional[Dict] = None
     primer_only: bool = False
 
+    @property
+    def no_op(self) -> bool:
+        """Whether the step ran no forward: it produced no output and launched no primer."""
+        return self.output is None and not self.primer_only
+
 
 @dataclass
 class _AsyncScheduleRequestResult:

@@ -5,6 +5,7 @@ import concurrent.futures
 import functools
 import gc
 import logging
+import time
 import warnings
 from datetime import datetime
 from enum import Enum, auto
@@ -116,6 +117,82 @@ class DynamicInferenceEngineStepResult(TypedDict):
 # pylint: disable=line-too-long
 class EngineLoopMixin:
     """Step loop, shutdown, and run loops for `DynamicInferenceEngine`."""
+
+    # How often a blocked admission is retried even if none of the tracked capacity counters
+    # changed (a liveness backstop for admission conditions they do not capture).
+    _ADMISSION_RETRY_INTERVAL_S = 0.02
+    # (capacity counters, time) of the last step that admitted nothing while requests waited.
+    _admission_blocked: Optional[Tuple[tuple, float]] = None
+    # Whether the last step ran no forward.
+    _last_step_no_op: bool = False
+
+    def _admission_resources(self) -> tuple:
+        """Cheap counters that change whenever capacity for a waiting request may have freed."""
+        context = self.context
+        return (
+            context.total_request_count,
+            context.paused_request_count,
+            context.kv_block_allocator.get_total_used(),
+            getattr(getattr(context, "mamba_metadata", None), "mamba_state_free_slot_count", None),
+            self.pending_kv_import_count,
+            self.pending_kv_push_count,
+            self.pinned_handoff_block_count,
+            len(self.waiting_request_ids),
+        )
+
+    def _waiting_is_runnable(self) -> bool:
+        """Whether the waiting queue counts as work.
+
+        A waiting request that the last step could not admit (e.g. pending KV handoffs hold
+        every recurrent-state slot) is not work until capacity changes: counting it would
+        make the loop step again at once, admit nothing, and spin. Admission is retried as
+        soon as any tracked capacity counter changes, and at least every
+        ``_ADMISSION_RETRY_INTERVAL_S``.
+        """
+        if not self.waiting_request_ids:
+            return False
+        if self._admission_blocked is None:
+            return True
+        resources, since = self._admission_blocked
+        if (
+            resources != self._admission_resources()
+            or time.monotonic() - since >= self._ADMISSION_RETRY_INTERVAL_S
+        ):
+            self._admission_blocked = None
+            return True
+        return False
+
+    def _local_runnable_work(self) -> int:
+        """Number of requests this rank can make progress on now."""
+        return (
+            self.context.get_active_request_count()
+            + (len(self.waiting_request_ids) if self._waiting_is_runnable() else 0)
+            + int(self.has_admittable_kv_import)
+        )
+
+    def _note_step_outcome(self) -> None:
+        """Mark admission blocked if the step ran no forward while requests still wait."""
+        if self._last_step_no_op and self.waiting_request_ids:
+            self._admission_blocked = (self._admission_resources(), time.monotonic())
+        else:
+            self._admission_blocked = None
+
+    def _run_ep_dummy_forward(self, advance_clocks: bool) -> None:
+        """Run a dummy forward so that this rank joins its EP peers' collectives.
+
+        Args:
+            advance_clocks (bool): Advance the step and prefix-cache LRU clocks. False when
+                the pass already advanced them in a step that ran no forward.
+        """
+        self.step_start_event.record()
+        nvtx_range_push("EP-dummy-forward")
+        self.controller.dummy_forward()
+        self.step_end_event.record()
+        self.step_end_event.synchronize()
+        nvtx_range_pop("EP-dummy-forward")
+        if advance_clocks:
+            self.context.step_count += 1
+            self.context.prefix_cache_lru_clock += 1
 
     # Map stable states to their corresponding asyncio events.
     _STATE_EVENTS = (
@@ -230,6 +307,7 @@ class EngineLoopMixin:
             await self.controller.async_generate_output_tokens_dynamic_batch(**controller_kwargs)
         )
         self.decode_only = controller_result.decode_only
+        self._last_step_no_op = controller_result.no_op
         pre_step_context_state["decode_only"] = self.decode_only
         result = controller_result.output
         if result is not None:
@@ -571,6 +649,7 @@ class EngineLoopMixin:
         """
         last_step_data = await self.async_forward()
         ret = await self.async_bookkeep(*last_step_data)
+        self._note_step_outcome()
         # The coordinator loop collects once every EP rank is idle instead.
         if (
             self.gc_mode == "defer_full"
@@ -705,17 +784,15 @@ class EngineLoopMixin:
                     )
                 self._poll_pending_kv_imports()
                 self._poll_pending_kv_pushes()
-                if (
-                    self.context.get_active_request_count() > 0
-                    or self.waiting_request_ids
-                    or self.has_admittable_kv_import
-                ):
+                if self._local_runnable_work() > 0:
                     await self.async_step()
+                    # Let other tasks on the event loop run between steps.
+                    await asyncio.sleep(0)
                 else:
-                    # Reached when there is no model work to step but a handoff transfer is
-                    # still pending. Handles expose polling rather than an async completion
-                    # callback, so yield briefly to avoid busy-spinning while keeping decode
-                    # admission responsive when the transfer completes.
+                    # Nothing can run now: a handoff transfer is pending, or every waiting
+                    # request is blocked on capacity that has not changed since the last
+                    # admission attempt. Handles expose polling rather than an async
+                    # completion callback, so yield briefly and re-check.
                     await asyncio.sleep(0.001)
         except asyncio.CancelledError:
             pass
@@ -741,11 +818,7 @@ class EngineLoopMixin:
                 self.schedule_requests()
 
                 if self.state in (EngineState.RUNNING, EngineState.PAUSING):
-                    local_schedulable = (
-                        self.context.get_active_request_count()
-                        + len(self.waiting_request_ids)
-                        + int(self.has_admittable_kv_import)
-                    )
+                    local_schedulable = self._local_runnable_work()
                     local_pending_transfers = (
                         self.pending_kv_import_count + self.pending_kv_push_count
                     )
@@ -779,19 +852,18 @@ class EngineLoopMixin:
                         self.state = EngineState.PAUSED
                         self._state_events[EngineState.PAUSED].set()
                     elif global_work > 0:
-                        # At least one EP peer has work: all must participate.
+                        # At least one EP peer has work: every rank runs exactly one forward
+                        # this pass, a dummy one if it has nothing to run.
                         if local_schedulable > 0:
                             await self.async_step()
+                            if self._last_step_no_op and self.tp_ep_world_size > 1:
+                                # The step admitted nothing and ran no forward, so join the
+                                # peers' collectives. The step already advanced the clocks.
+                                self._run_ep_dummy_forward(advance_clocks=False)
                         else:
-                            # Dummy forward to participate in the EP collective.
-                            self.step_start_event.record()
-                            nvtx_range_push("EP-dummy-forward")
-                            self.controller.dummy_forward()
-                            self.step_end_event.record()
-                            self.step_end_event.synchronize()
-                            nvtx_range_pop("EP-dummy-forward")
-                            self.context.step_count += 1
-                            self.context.prefix_cache_lru_clock += 1
+                            self._run_ep_dummy_forward(advance_clocks=True)
+                        # Let other tasks on the event loop run between steps.
+                        await asyncio.sleep(0)
                     else:
                         # No work, but not all pausing means the engine has drained.
                         self._collect_gc_while_idle()
