@@ -913,36 +913,6 @@ explicit stop token IDs. Prefix caching and speculative decoding must be
 disabled. Each request must fit in one prefill batch and in the cache through
 its requested output length.
 
-### Offline GPT shared-storage example
-
-`examples/inference/run_mps_prefill_decode.sh` runs two native Megatron
-processes per GPU in a tensor-parallel replica. Each decode rank loads a GPT checkpoint and allocates
-the per-layer attention cache. The prefill process opens CUDA IPC mappings for
-that model's weights and cache tensors. Each prompt owns one of two cache
-slots. Prefill writes keys and values into the slot and records an
-interprocess CUDA event. Decode waits for that event and appends to the same
-slot. After decode has consumed the result, prefill can reuse that slot for a
-later prompt. Only startup descriptors and notifications travel through the
-pair's private rendezvous file.
-
-Use a running MPS daemon, its `CUDA_MPS_PIPE_DIRECTORY`, and the
-ordered list of physical GPU UUIDs in `CUDA_VISIBLE_DEVICES`. From the repo root, pass the
-checkpoint, tokenizer and model arguments for a working GPT inference launch:
-
-```bash
-bash examples/inference/run_mps_prefill_decode.sh "${MODEL_ARGS[@]}" \
-    --prompts "First prompt" "Second prompt" "Third prompt" \
-    --num-tokens-to-generate 8 --verify-shared-decode
-```
-
-The verification option replays each request on the owner and compares every
-generated token. This offline prototype uses eager GPT inference, greedy
-generation, two static slots and matching tensor parallelism on both roles.
-Both workers default to 100% MPS active threads.
-`--prefill-sm-percent` and `--decode-sm-percent` set
-independent ceilings. Native HTTP serving with paged-cache admission follows
-the separate configuration below.
-
 ### Native HTTP serving on separate GPUs
 
 The native HTTP server can run prefill and decode on separate GPUs; no Dynamo

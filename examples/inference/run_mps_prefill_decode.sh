@@ -8,14 +8,11 @@ set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 if [[ ${1:-} == --help ]]; then
     echo "Start the shared HTTP server: $0 MODEL_ARGS... [--host HOST] [--port PORT]"
-    echo "Supply --prompts for the offline tensor-parallel GPT example."
     exec "${PYTHON_EXECUTABLE:-python}" "$script_dir/mps_client.py" --help
 fi
-entry=examples.inference.mps_http_server
 args=()
 for arg in "$@"; do
     [[ $arg != --serve ]] || continue
-    if [[ $arg == --prompts ]]; then entry=examples.inference.shared_prefill_decode; fi
     args+=("$arg")
 done
 if (( $# == 0 )); then
@@ -33,7 +30,7 @@ print(",".join("GPU-" + str(torch.cuda.get_device_properties(i).uuid).removepref
 fi
 if [[ -z $CUDA_VISIBLE_DEVICES ]]; then echo "No visible CUDA device" >&2; exit 2; fi
 IFS=, read -ra devices <<< "$CUDA_VISIBLE_DEVICES"
-if [[ $entry == examples.inference.mps_http_server && ${#devices[@]} != 1 ]]; then
+if (( ${#devices[@]} != 1 )); then
     echo "Select one GPU UUID per shared HTTP replica." >&2
     exit 2
 fi
@@ -63,7 +60,7 @@ nvidia-cuda-mps-control <<< get_server_list > /dev/null
 for role in prefill decode; do
     "${PYTHON_EXECUTABLE:-python}" "$script_dir/mps_client.py" "$role" "${args[@]}" --exec \
         "${PYTHON_EXECUTABLE:-python}" -m torch.distributed.run --standalone \
-        --nproc-per-node "${#devices[@]}" --module "$entry" \
+        --nproc-per-node=1 --module examples.inference.mps_http_server \
         --shared-role "$role" --pair-store "$rendezvous_dir/store" &
     workers+=("$!")
 done
