@@ -872,6 +872,37 @@ yet covered — notably video, audio, and pipeline parallelism.
 
 ## Disaggregated Prefill and Decode
 
+### Same-GPU MPS experiment with shared storage
+
+`examples/inference/run_mps_prefill_decode.sh` runs two native Megatron
+processes on one GPU. The decode process loads a GPT checkpoint and allocates
+the per-layer attention cache. The prefill process opens CUDA IPC mappings for
+that model's weights and cache tensors. Each prompt owns one of two cache
+slots. Prefill writes keys and values into the slot and records an
+interprocess CUDA event. Decode waits for that event and appends to the same
+slot. After decode has consumed the result, prefill can reuse that slot for a
+later prompt. Only startup descriptors and notifications travel through the
+pair's private rendezvous file.
+
+Use a running MPS daemon, its `CUDA_MPS_PIPE_DIRECTORY`, and the single
+physical GPU UUID in `CUDA_VISIBLE_DEVICES`. From the repo root, pass the
+checkpoint, tokenizer and model arguments for a working GPT inference launch:
+
+```bash
+bash examples/inference/run_mps_prefill_decode.sh "${MODEL_ARGS[@]}" \
+    --prompts "First prompt" "Second prompt" "Third prompt" \
+    --num-tokens-to-generate 8 --verify-shared-decode
+```
+
+The verification option replays each request on the owner and compares every
+generated token. This offline prototype uses ordinary GPT attention, greedy
+generation, two static slots and one GPU per role. Both workers default to
+100% MPS active threads. `PREFILL_SM_PERCENT` and `DECODE_SM_PERCENT` set
+independent ceilings. Native HTTP serving with paged-cache admission follows
+the separate configuration below.
+
+### Native HTTP serving on separate GPUs
+
 The native HTTP server can run prefill and decode on separate GPUs; no Dynamo
 deployment or client-side handoff is needed. Enable it with role-tagged
 `--inference-shards` and prefix caching on
@@ -905,48 +936,6 @@ curl http://localhost:5000/v1/completions \
     -H 'Content-Type: application/json' \
     -d '{"model":"EMPTY","prompt":"Hello","max_tokens":32,"temperature":0}'
 ```
-
-### Share one replica's GPUs with CUDA MPS
-
-On one node, the experimental launcher runs a prefill process and a decode
-process on each GPU assigned to a replica. The two roles use separate torchrun
-worlds with the same ordered GPU UUIDs and model arguments. Each role loads
-its own copy of the weights and allocates its own cache. Size both caches and
-leave memory for the two sets of CUDA graphs.
-
-Run this in a GPU allocation with Megatron, NIXL and CUDA MPS available.
-Set `CUDA_VISIBLE_DEVICES` to the GPU UUIDs assigned to this replica, in rank
-order. The following example starts a private MPS daemon for the pair:
-
-```bash
-(
-    set -e
-    : "${CUDA_VISIBLE_DEVICES:?Export the replica GPU UUIDs first}"
-    mps_dir=$(mktemp -d)
-    export CUDA_MPS_PIPE_DIRECTORY="$mps_dir/pipe" CUDA_MPS_LOG_DIRECTORY="$mps_dir/log"
-    mkdir -p "$CUDA_MPS_PIPE_DIRECTORY" "$CUDA_MPS_LOG_DIRECTORY"
-    nvidia-cuda-mps-control -d
-    trap 'echo quit | nvidia-cuda-mps-control' EXIT
-    bash examples/inference/run_mps_prefill_decode.sh "${MODEL_ARGS[@]}" \
-        --cuda-graph-impl local --inference-cuda-graph-scope block --port 5000
-)
-```
-
-With an existing daemon, set its pipe directory and run the launcher directly.
-Send requests to the native HTTP frontend on the requested port. Its coordinator
-assigns prefill and decode work and uses NIXL to hand off KV blocks and, for
-hybrid models, recurrent state. A private rendezvous file shares the coordinator's
-bound address across the two worlds. Model-parallel collectives stay within each
-role. Each pair serves one endpoint.
-
-`PREFILL_SM_PERCENT` and `DECODE_SM_PERCENT` default to 100. Each value limits
-the active threads available to that MPS client. They can sum above 100 and
-do not reserve exclusive SMs. To test whether colocation improves service,
-compare with one native mixed-batching replica on the same GPUs and prompt
-arrivals. Measure time to first token, p99 inter-token latency and output
-tokens/s alongside peak memory.
-
-### Request routing
 
 There is no disaggregation flag in the HTTP request. The native coordinator
 routes prefill, reserves a decode engine, transfers KV state (plus conv/SSM

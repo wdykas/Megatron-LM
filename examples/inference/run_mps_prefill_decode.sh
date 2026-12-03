@@ -6,7 +6,7 @@
 set -euo pipefail
 
 if (( $# == 0 )); then
-    echo "Usage: bash $0 MEGATRON_SERVER_ARGS... (see docs/mcore-inference-user-guide.md)" >&2
+    echo "Usage: bash $0 MEGATRON_ARGS... --prompts PROMPT..." >&2
     exit 2
 fi
 : "${CUDA_VISIBLE_DEVICES:?Set this to the replica's comma-separated GPU UUIDs}"
@@ -16,6 +16,10 @@ if [[ ! $CUDA_VISIBLE_DEVICES =~ ^GPU-[[:xdigit:]-]+(,GPU-[[:xdigit:]-]+)*$ ]]; 
     exit 2
 fi
 IFS=, read -ra devices <<< "$CUDA_VISIBLE_DEVICES"
+if (( ${#devices[@]} != 1 )); then
+    echo "Select one GPU for the shared-storage prototype" >&2
+    exit 2
+fi
 prefill_percent=${PREFILL_SM_PERCENT:-100}
 decode_percent=${DECODE_SM_PERCENT:-100}
 for percent in "$prefill_percent" "$decode_percent"; do
@@ -40,15 +44,16 @@ trap stop_workers EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-server=$(dirname "${BASH_SOURCE[0]}")/../../tools/run_dynamic_text_generation_server.py
 for role in prefill decode; do
     percent=$prefill_percent
     if [[ $role == decode ]]; then percent=$decode_percent; fi
     CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=$percent \
         "${PYTHON_EXECUTABLE:-python}" -m torch.distributed.run --standalone \
-        --nproc-per-node "${#devices[@]}" "$server" "$@" \
-        --mps-pair "$role" "$rendezvous_dir/store" \
-        --inference-dynamic-batching-prefix-caching --disagg-kv-transport-backend nixl &
+        --nproc-per-node 1 --module examples.inference.shared_prefill_decode "$@" \
+        --shared-role "$role" --pair-store "$rendezvous_dir/store" &
     workers+=("$!")
 done
-wait -n "${workers[@]}"
+wait -n -p first_exit "${workers[@]}"
+for pid in "${workers[@]}"; do
+    if [[ $pid != "$first_exit" ]]; then wait "$pid"; fi
+done

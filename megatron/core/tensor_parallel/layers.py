@@ -425,7 +425,7 @@ class VocabParallelEmbedding(torch.nn.Module):
                 torch.empty(
                     self.num_embeddings_per_partition,
                     self.embedding_dim,
-                    device=torch.cuda.current_device(),
+                    device="meta" if config.init_model_with_meta_device else torch.cuda.current_device(),
                     dtype=config.params_dtype,
                 )
             )
@@ -1257,7 +1257,7 @@ class ColumnParallelLinear(torch.nn.Module):
                     torch.empty(
                         self.output_size_per_partition,
                         self.input_size,
-                        device=torch.cuda.current_device(),
+                        device="meta" if config.init_model_with_meta_device else torch.cuda.current_device(),
                         dtype=config.params_dtype,
                     )
                 )
@@ -1303,7 +1303,7 @@ class ColumnParallelLinear(torch.nn.Module):
                 self.bias = Parameter(
                     torch.empty(
                         self.output_size_per_partition,
-                        device=torch.cuda.current_device(),
+                        device="meta" if config.init_model_with_meta_device else torch.cuda.current_device(),
                         dtype=config.params_dtype,
                     )
                 )
@@ -1655,7 +1655,7 @@ class RowParallelLinear(torch.nn.Module):
                 torch.empty(
                     self.output_size,
                     self.input_size_per_partition,
-                    device=torch.cuda.current_device(),
+                    device="meta" if config.init_model_with_meta_device else torch.cuda.current_device(),
                     dtype=config.params_dtype,
                 )
             )
@@ -1701,7 +1701,7 @@ class RowParallelLinear(torch.nn.Module):
                 self.bias = Parameter(
                     torch.empty(
                         self.output_size,
-                        device=torch.cuda.current_device(),
+                        device="meta" if config.init_model_with_meta_device else torch.cuda.current_device(),
                         dtype=config.params_dtype,
                     )
                 )

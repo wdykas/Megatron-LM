@@ -77,7 +77,7 @@ class DisaggDynamicInferenceEngine(StateHandoffDynamicInferenceEngine):
 
     @internal_api
     def set_disaggregation_config(
-        self, *, role, identity, spawn_coordinator, coordinator_group=None, coordinator_store=None
+        self, *, role, identity, spawn_coordinator, coordinator_group
     ) -> None:
         """Configure one coordinator-native prefill or decode instance."""
 
@@ -88,7 +88,6 @@ class DisaggDynamicInferenceEngine(StateHandoffDynamicInferenceEngine):
             identity=identity,
             spawn_coordinator=spawn_coordinator,
             coordinator_group=coordinator_group,
-            coordinator_store=coordinator_store,
         )
         self.setup_kv_transfer(role)
         self._instance_transfer_meta = self._build_instance_transfer_meta()

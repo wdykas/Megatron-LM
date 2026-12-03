@@ -28,18 +28,7 @@ class NativeDisaggregationConfig:
     role: Literal["prefill", "decode"]
     identity: str
     spawn_coordinator: bool
-    coordinator_group: dist.ProcessGroup | None
-    coordinator_store: dist.Store | None = None
-
-    def share_address(self, address: str | None) -> str:
-        """Publish the bound address to every rank, including independent role worlds."""
-        if self.coordinator_store is not None:
-            if address is not None:
-                self.coordinator_store.set("coordinator_address", address)
-            return self.coordinator_store.get("coordinator_address").decode()
-        addresses = [address]
-        dist.broadcast_object_list(addresses, src=0, group=self.coordinator_group)
-        return addresses[0]
+    coordinator_group: dist.ProcessGroup
 
 
 def validate_disaggregation_shards(

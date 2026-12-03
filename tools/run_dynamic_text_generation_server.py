@@ -25,7 +25,9 @@ from examples.inference.advanced.vlm_dynamic_inference import (  # noqa: E402
     _print_resolved_args,
     add_vlm_inference_args,
 )
-from examples.inference.advanced.vlm_dynamic_inference import get_model as get_vlm_model  # noqa: E402
+from examples.inference.advanced.vlm_dynamic_inference import (  # noqa: E402
+    get_model as get_vlm_model,
+)
 from examples.multimodal.multimodal_args import add_multimodal_extra_args  # noqa: E402
 from megatron.core.inference.config import (  # noqa: E402
     ImageProcessingConfig,
@@ -33,7 +35,6 @@ from megatron.core.inference.config import (  # noqa: E402
     MultimodalPromptConfig,
     VideoProcessingConfig,
 )
-from megatron.core.inference.disaggregation.engine import DisaggDynamicInferenceEngine  # noqa: E402
 from megatron.core.inference.engine_factory import build_dynamic_inference_engine  # noqa: E402
 from megatron.core.inference.engines import DynamicInferenceEngine  # noqa: E402
 from megatron.core.inference.model_inference_wrappers.multimodal.vlm_inference_wrapper import (  # noqa: E402,E501
@@ -47,7 +48,6 @@ from megatron.core.inference.text_generation_server.dynamic_text_gen_server impo
 )
 from megatron.core.utils import (  # noqa: E402
     configure_nvtx_profiling,
-    get_pg_rank,
     get_pg_size,
     trace_async_exceptions,
     unwrap_model,
@@ -79,10 +79,6 @@ def add_text_generation_server_args(parser: argparse.ArgumentParser):
     # add_vlm_inference_args calls add_inference_args internally; don't double-add.
     parser = add_vlm_inference_args(parser)
     parser = add_multimodal_extra_args(parser)
-    parser.add_argument(
-        "--mps-pair", nargs=2, metavar=("ROLE", "RENDEZVOUS_FILE"),
-        help="Launch one independent prefill or decode world for run_mps_prefill_decode.sh.",
-    )
     parser.add_argument("--port", type=int, default=5000, help="Port for Flask server to run on")
     parser.add_argument(
         "--host",
@@ -231,25 +227,6 @@ def _build_engine_for_vlm_or_gpt(cfg, is_vlm: bool) -> DynamicInferenceEngine:
     # Role-tagged --inference-shards: build and load the model on this rank's shard
     # process groups, then let the core factory select the disaggregated engine.
     pg_collection = checkpoint_group = None
-    if getattr(args, "mps_pair", None):
-        role, rendezvous = args.mps_pair
-        if role not in ("prefill", "decode") or is_vlm or args.inference_shards:
-            raise ValueError("--mps-pair requires a text prefill or decode worker with its own rank world")
-        if (
-            args.disagg_kv_transport_backend != "nixl"
-            or not args.inference_dynamic_batching_enable_prefix_caching
-        ):
-            raise ValueError("--mps-pair requires NIXL handoff and prefix caching")
-        engine = get_dynamic_inference_engine(
-            engine_class=DisaggDynamicInferenceEngine, disaggregation_role=role
-        )
-        engine.set_disaggregation_config(
-            role=role,
-            identity=f"{role}_dp{get_pg_rank(engine.pg_collection.dp)}",
-            spawn_coordinator=(role == "prefill" and torch.distributed.get_rank() == 0),
-            coordinator_store=torch.distributed.FileStore(rendezvous, -1),
-        )
-        return engine
     if spec_declares_disaggregation(args.inference_shards):
         shards = build_inference_pg_collections_for_shards(
             torch.distributed.get_world_size(), args.inference_shards
@@ -411,11 +388,6 @@ async def run_text_generation_server(
         launch_inference_coordinator=True,
         hostname=hostname,
     )
-
-    if getattr(args, "mps_pair", None) and args.mps_pair[0] == "decode":
-        # The prefill world owns the pair's HTTP frontend.
-        await engine.engine_loop_task
-        return
 
     num_replicas = getattr(args, 'frontend_replicas', -1)
     if num_replicas < 0:
