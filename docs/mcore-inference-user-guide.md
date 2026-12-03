@@ -875,7 +875,7 @@ yet covered — notably video, audio, and pipeline parallelism.
 ### Same-GPU MPS experiment with shared storage
 
 `examples/inference/run_mps_prefill_decode.sh` runs two native Megatron
-processes on one GPU. The decode process loads a GPT checkpoint and allocates
+processes per GPU in a tensor-parallel replica. Each decode rank loads a GPT checkpoint and allocates
 the per-layer attention cache. The prefill process opens CUDA IPC mappings for
 that model's weights and cache tensors. Each prompt owns one of two cache
 slots. Prefill writes keys and values into the slot and records an
@@ -884,8 +884,8 @@ slot. After decode has consumed the result, prefill can reuse that slot for a
 later prompt. Only startup descriptors and notifications travel through the
 pair's private rendezvous file.
 
-Use a running MPS daemon, its `CUDA_MPS_PIPE_DIRECTORY`, and the single
-physical GPU UUID in `CUDA_VISIBLE_DEVICES`. From the repo root, pass the
+Use a running MPS daemon, its `CUDA_MPS_PIPE_DIRECTORY`, and the
+ordered list of physical GPU UUIDs in `CUDA_VISIBLE_DEVICES`. From the repo root, pass the
 checkpoint, tokenizer and model arguments for a working GPT inference launch:
 
 ```bash
@@ -895,9 +895,10 @@ bash examples/inference/run_mps_prefill_decode.sh "${MODEL_ARGS[@]}" \
 ```
 
 The verification option replays each request on the owner and compares every
-generated token. This offline prototype uses ordinary GPT attention, greedy
-generation, two static slots and one GPU per role. Both workers default to
-100% MPS active threads. `PREFILL_SM_PERCENT` and `DECODE_SM_PERCENT` set
+generated token. This offline prototype uses eager GPT inference, greedy
+generation, two static slots and matching tensor parallelism on both roles.
+Both workers default to 100% MPS active threads.
+`PREFILL_SM_PERCENT` and `DECODE_SM_PERCENT` set
 independent ceilings. Native HTTP serving with paged-cache admission follows
 the separate configuration below.
 

@@ -16,10 +16,6 @@ if [[ ! $CUDA_VISIBLE_DEVICES =~ ^GPU-[[:xdigit:]-]+(,GPU-[[:xdigit:]-]+)*$ ]]; 
     exit 2
 fi
 IFS=, read -ra devices <<< "$CUDA_VISIBLE_DEVICES"
-if (( ${#devices[@]} != 1 )); then
-    echo "Select one GPU for the shared-storage prototype" >&2
-    exit 2
-fi
 prefill_percent=${PREFILL_SM_PERCENT:-100}
 decode_percent=${DECODE_SM_PERCENT:-100}
 for percent in "$prefill_percent" "$decode_percent"; do
@@ -49,7 +45,7 @@ for role in prefill decode; do
     if [[ $role == decode ]]; then percent=$decode_percent; fi
     CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=$percent \
         "${PYTHON_EXECUTABLE:-python}" -m torch.distributed.run --standalone \
-        --nproc-per-node 1 --module examples.inference.shared_prefill_decode "$@" \
+        --nproc-per-node "${#devices[@]}" --module examples.inference.shared_prefill_decode "$@" \
         --shared-role "$role" --pair-store "$rendezvous_dir/store" &
     workers+=("$!")
 done
