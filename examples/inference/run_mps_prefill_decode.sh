@@ -40,10 +40,17 @@ trap stop_workers EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+preferred=${PREFERRED_ROLE:-equal}
+case "$preferred" in equal|prefill|decode) ;; *) echo "PREFERRED_ROLE must be equal, prefill or decode" >&2; exit 2;; esac
 for role in prefill decode; do
+    priority=${CUDA_MPS_CLIENT_PRIORITY:-0}
+    if [[ $preferred != equal ]]; then
+        priority=1
+        if [[ $preferred == "$role" ]]; then priority=0; fi
+    fi
     percent=$prefill_percent
     if [[ $role == decode ]]; then percent=$decode_percent; fi
-    CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=$percent \
+    CUDA_MPS_CLIENT_PRIORITY=$priority CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=$percent \
         "${PYTHON_EXECUTABLE:-python}" -m torch.distributed.run --standalone \
         --nproc-per-node "${#devices[@]}" --module examples.inference.shared_prefill_decode "$@" \
         --shared-role "$role" --pair-store "$rendezvous_dir/store" &
