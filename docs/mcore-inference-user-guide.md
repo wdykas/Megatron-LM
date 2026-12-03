@@ -872,6 +872,49 @@ yet covered — notably video, audio, and pipeline parallelism.
 
 ## Disaggregated Prefill and Decode
 
+### Same-GPU MPS HTTP serving
+
+The shared launcher starts a persistent prefill process and decode process on
+one GPU. Both use the same checkpoint weights, attention KV pages and hybrid
+recurrent state through CUDA IPC. Decode owns the live request slots. Each
+prefill batch writes directly to the pages reserved for its requests. A CUDA
+event publishes its first tokens while decode can continue earlier requests.
+The server uses Megatron's text and chat HTTP endpoints and accepts requests
+as they arrive.
+
+Select one GPU and pass the model and dynamic batching arguments you would give
+the native server. Run one deployment at a time on that GPU.
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+bash examples/inference/run_mps_prefill_decode.sh "${MODEL_ARGS[@]}" \
+    --host 127.0.0.1 --port 5000 \
+    --prefill-sm-percent 100 --decode-sm-percent 100 \
+    --prefill-priority below-normal --decode-priority normal
+```
+
+The shared launcher starts a private MPS daemon and closes it when the workers
+exit. To use an existing daemon, set `CUDA_MPS_PIPE_DIRECTORY` and select
+the device by physical GPU UUID.
+
+After `GET /health` returns ready, point a client at
+`http://127.0.0.1:5000/v1`. Both completion endpoints support streaming.
+
+```bash
+curl -sS http://127.0.0.1:5000/v1/completions \
+    -H 'Content-Type: application/json' \
+    -d '{"model":"EMPTY","prompt":"The capital of France is","temperature":0,"max_tokens":16}'
+```
+
+This HTTP path targets BF16 MoE models with prepared grouped expert weights
+at TP1 and EP1. Set `--checkpoint-model-prefix`
+for checkpoints with nested key names. Generation supports sampling, EOS and
+explicit stop token IDs. Prefix caching and speculative decoding must be
+disabled. Each request must fit in one prefill batch and in the cache through
+its requested output length.
+
+### Native HTTP serving on separate GPUs
+
 The native HTTP server can run prefill and decode on separate GPUs; no Dynamo
 deployment or client-side handoff is needed. Enable it with role-tagged
 `--inference-shards` and prefix caching on

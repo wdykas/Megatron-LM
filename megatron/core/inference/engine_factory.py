@@ -6,6 +6,7 @@ import logging
 from typing import Any
 
 import torch.distributed as dist
+from torch import Tensor
 
 from megatron.core.inference.config import InferenceConfig
 from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
@@ -35,6 +36,7 @@ def build_dynamic_inference_engine(
     inference_config: InferenceConfig | None = None,
     inference_wrapper_cls: type[AbstractModelInferenceWrapper] = GPTInferenceWrapper,
     engine_cls: type[DynamicInferenceEngine] | None = None,
+    shared_cache: dict[str, Tensor] | None = None,
 ) -> DynamicInferenceEngine:
     """Build and configure a dynamic inference engine.
 
@@ -46,6 +48,7 @@ def build_dynamic_inference_engine(
     Args:
         model: Distributed Megatron model to serve.
         tokenizer: Tokenizer consumed by the text generation controller.
+        shared_cache: Existing same-device KV and recurrent tensors to bind before graph capture.
         inference_config: Runtime inference configuration. Defaults to
             :class:`InferenceConfig`.
         inference_wrapper_cls: Model inference wrapper implementation.
@@ -95,7 +98,8 @@ def build_dynamic_inference_engine(
         # The role sizes role-specific buffers (decode holds no Mamba prefix
         # cache), so the context must know it before it allocates them.
         inference_config.disaggregation_role = assignment.spec.role
-    context = DynamicInferenceContext(model.config, inference_config)
+    cache_kwargs = {"shared_cache": shared_cache} if shared_cache is not None else {}
+    context = DynamicInferenceContext(model.config, inference_config, **cache_kwargs)
     inference_wrapped_model = inference_wrapper_cls(model, context)
     controller = TextGenerationController(
         inference_wrapped_model=inference_wrapped_model, tokenizer=tokenizer

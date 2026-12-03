@@ -402,7 +402,14 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             "Only pass `model_config` and `inference_config`"
         ),
     )
-    def __init__(self, model_config: TransformerConfig, inference_config: InferenceConfig):
+    def __init__(
+        self,
+        model_config: TransformerConfig,
+        inference_config: InferenceConfig,
+        *,
+        shared_cache: Optional[Dict[str, Tensor]] = None,
+    ):
+        self._shared_cache = shared_cache
         super().__init__(inference_config=inference_config)
 
         # Prefix caching configuration
@@ -1282,10 +1289,20 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         if inference_config._verbose and torch.distributed.get_rank() == 0:
             logging.info("\n".join(log_lines))
 
+    def _cache_tensor(self, name, shape, *, dtype, device):
+        """Bind a mapped peer allocation before graph capture, or allocate the native cache."""
+        if self._shared_cache is None:
+            return torch.empty(shape, dtype=dtype, device=device)
+        tensor = self._shared_cache[name]
+        if tensor.shape != shape or tensor.dtype != dtype or tensor.device != torch.device(device):
+            raise ValueError(f"Incompatible shared inference cache tensor {name}")
+        return tensor
+
     def _allocate_memory_buffer(self):
         """Allocate the KV cache memory buffer."""
         if self.cache_mla_latent:
-            self.memory_buffer = torch.empty(
+            self.memory_buffer = self._cache_tensor(
+                "memory_buffer",
                 (
                     self.num_attention_layers,
                     self.kv_block_allocator.pool_size,
@@ -1296,7 +1313,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 device=torch.cuda.current_device(),
             )
         else:
-            self.memory_buffer = torch.empty(
+            self.memory_buffer = self._cache_tensor(
+                "memory_buffer",
                 (
                     2,  # key and value
                     self.num_attention_layers,
@@ -1309,7 +1327,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 device=torch.cuda.current_device(),
             )
         if self.cache_dsa_indexer_keys:
-            self.dsa_memory_buffer = torch.empty(
+            self.dsa_memory_buffer = self._cache_tensor(
+                "dsa_memory_buffer",
                 (
                     self.num_attention_layers,
                     self.kv_block_allocator.pool_size,
@@ -1397,12 +1416,14 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             self.mamba_metadata.bind_cpu_buffers(_mamba_cpu_bufs)
             self.mamba_metadata.bind_gpu_buffers(self.gpu_view)
             state_slot_count = self.max_requests + int(self.reserve_recurrent_state_dummy_slot)
-            self.mamba_conv_states = torch.empty(
+            self.mamba_conv_states = self._cache_tensor(
+                "mamba_conv_states",
                 (self.num_mamba_layers, state_slot_count) + self.mamba_conv_states_shape,
                 dtype=self.mamba_conv_states_dtype,
                 device=torch.cuda.current_device(),
             )
-            self.mamba_ssm_states = torch.empty(
+            self.mamba_ssm_states = self._cache_tensor(
+                "mamba_ssm_states",
                 (self.num_mamba_layers, state_slot_count) + self.mamba_ssm_states_shape,
                 dtype=self.mamba_ssm_states_dtype,
                 device=torch.cuda.current_device(),
@@ -3925,7 +3946,12 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         return self.prefix_cache_registry.match_kv_prefix(hashes)
 
     def add_request(
-        self, req: DynamicInferenceRequest, prefill_chunk_length: Optional[int] = None
+        self,
+        req: DynamicInferenceRequest,
+        prefill_chunk_length: Optional[int] = None,
+        *,
+        reserved_blocks: Optional[Tensor] = None,
+        reserved_ssm_slot: Optional[int] = None,
     ) -> None:
         """Add request to context. At this stage, we assume that the request is valid and can be added, as the checks are done in the schedule function.
 
@@ -3936,6 +3962,12 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         Return:
             None
         """
+        # A co-resident decoder can reserve the pages and recurrent slot for a full prefill.
+        if reserved_blocks is not None and (
+            self.enable_prefix_caching or prefill_chunk_length is not None
+        ):
+            raise ValueError("Preassigned pages require full prefill with prefix caching disabled")
+
         # If tensor state is deallocated, do not add request.
         if not self.is_tensor_state_allocated:
             raise TensorStateDeallocatedError(req.request_id)
@@ -3991,7 +4023,11 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         new_block_ids = None
         if num_blocks_from_pool > 0:
-            new_block_ids = self.kv_block_allocator.allocate_memory_blocks(num_blocks_from_pool)
+            new_block_ids = (
+                reserved_blocks
+                if reserved_blocks is not None
+                else self.kv_block_allocator.allocate_memory_blocks(num_blocks_from_pool)
+            )
             if new_block_ids is None or len(new_block_ids) != num_blocks_from_pool:
                 # Roll back the pin so a failed add does not leak ref counts on
                 # the matched blocks (which would make them permanently unevictable).
@@ -4265,7 +4301,11 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         if self.is_hybrid_model and req.finished_chunk_token_count == 0:
             # Allocate a slot for Mamba states
-            mamba_idx = self.mamba_metadata.allocate_slot()
+            mamba_idx = (
+                reserved_ssm_slot
+                if reserved_ssm_slot is not None
+                else self.mamba_metadata.allocate_slot()
+            )
             if mamba_idx is None:
                 raise ContextOverflowError(req.request_id, "No Mamba slots available")
             self.mamba_metadata.request_to_mamba_state_idx[self.total_request_count] = mamba_idx
