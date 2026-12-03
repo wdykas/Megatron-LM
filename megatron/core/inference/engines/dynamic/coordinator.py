@@ -293,13 +293,7 @@ class CoordinatorMixin:
             dp_addr = None
 
         if disagg_config is not None and launch_inference_coordinator:
-            # Shards have disjoint process groups, so share the one coordinator
-            # address across the world before each shard broadcasts it locally.
-            bcast = [dp_addr]
-            torch.distributed.broadcast_object_list(
-                bcast, src=0, group=disagg_config.coordinator_group
-            )
-            [dp_addr] = bcast
+            dp_addr = disagg_config.share_address(dp_addr)
 
         # Find available ports for MP and bind to them.
         if self.is_mp_coordinator:
