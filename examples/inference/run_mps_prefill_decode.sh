@@ -5,6 +5,8 @@
 # Start a single-node inference replica pair on an existing CUDA MPS daemon.
 set -euo pipefail
 
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+if [[ ${1:-} == --help ]]; then exec "${PYTHON_EXECUTABLE:-python}" "$script_dir/mps_client.py" --help; fi
 if (( $# == 0 )); then
     echo "Usage: bash $0 MEGATRON_ARGS... --prompts PROMPT..." >&2
     exit 2
@@ -16,14 +18,6 @@ if [[ ! $CUDA_VISIBLE_DEVICES =~ ^GPU-[[:xdigit:]-]+(,GPU-[[:xdigit:]-]+)*$ ]]; 
     exit 2
 fi
 IFS=, read -ra devices <<< "$CUDA_VISIBLE_DEVICES"
-prefill_percent=${PREFILL_SM_PERCENT:-100}
-decode_percent=${DECODE_SM_PERCENT:-100}
-for percent in "$prefill_percent" "$decode_percent"; do
-    if [[ ! $percent =~ ^([1-9][0-9]?|100)$ ]]; then
-        echo "PREFILL_SM_PERCENT and DECODE_SM_PERCENT must be integers from 1 to 100" >&2
-        exit 2
-    fi
-done
 nvidia-cuda-mps-control <<< get_server_list > /dev/null
 
 workers=()
@@ -40,19 +34,10 @@ trap stop_workers EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-preferred=${PREFERRED_ROLE:-equal}
-case "$preferred" in equal|prefill|decode) ;; *) echo "PREFERRED_ROLE must be equal, prefill or decode" >&2; exit 2;; esac
 for role in prefill decode; do
-    priority=${CUDA_MPS_CLIENT_PRIORITY:-0}
-    if [[ $preferred != equal ]]; then
-        priority=1
-        if [[ $preferred == "$role" ]]; then priority=0; fi
-    fi
-    percent=$prefill_percent
-    if [[ $role == decode ]]; then percent=$decode_percent; fi
-    CUDA_MPS_CLIENT_PRIORITY=$priority CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=$percent \
+    "${PYTHON_EXECUTABLE:-python}" "$script_dir/mps_client.py" "$role" "$@" --exec \
         "${PYTHON_EXECUTABLE:-python}" -m torch.distributed.run --standalone \
-        --nproc-per-node "${#devices[@]}" --module examples.inference.shared_prefill_decode "$@" \
+        --nproc-per-node "${#devices[@]}" --module examples.inference.shared_prefill_decode \
         --shared-role "$role" --pair-store "$rendezvous_dir/store" &
     workers+=("$!")
 done
