@@ -50,7 +50,8 @@ class MambaSlotAllocator:
     def _cache_buffer(shared, shape, dtype, device):
         if shared is None:
             return torch.zeros(shape, dtype=dtype, device=device)
-        if tuple(shared.shape) != tuple(shape) or shared.dtype != dtype:
+        # The owner sizes the slot dimension; a mapping context only reads slots it is given.
+        if shared.shape[0] != shape[0] or shared.shape[2:] != shape[2:] or shared.dtype != dtype:
             raise ValueError("Incompatible shared Mamba prefix-cache buffer")
         return shared
 

@@ -77,6 +77,13 @@ def build_dynamic_inference_engine(
             engine_cls = PrefillOffloadEngine
         elif not issubclass(engine_cls, PrefillOffloadEngine):
             raise ValueError("prefill_offload requires a PrefillOffloadEngine subclass")
+        # The engine only runs decode forwards: size its per-step buffers for one token
+        # per request. The prefill process keeps the prompt token budget.
+        if inference_config.max_requests is None:
+            raise ValueError("prefill_offload requires an explicit max_requests")
+        inference_config.max_tokens = inference_config.max_requests * (
+            inference_config.num_speculative_tokens + 1
+        )
     if engine_cls is None:
         engine_cls = DisaggDynamicInferenceEngine if disaggregated else DynamicInferenceEngine
     elif disaggregated and not issubclass(engine_cls, DisaggDynamicInferenceEngine):

@@ -110,6 +110,10 @@ def run_prefill_worker(args: Namespace, store_path: str) -> None:
     store = pair_store(store_path, gpu_rank)
     weights, _, _ = export_decode_weights(model, gpu_rank, gpu_count)
     torch.cuda.synchronize()
+    # Packing the expert stacks freed the per-expert checkpoint storage. A single
+    # process would reuse that cached memory for its KV buffer; here the KV buffer is
+    # allocated by the engine process, so hand the memory back to the device.
+    torch.cuda.empty_cache()
     store.set("weights", pickle.dumps(weights))
     config = get_inference_config_from_model_and_args(model, args)
     engine = build_dynamic_inference_engine(

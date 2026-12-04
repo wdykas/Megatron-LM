@@ -85,6 +85,9 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
         )
         peer = pickle.loads(store.get("prefill"))
         self._scratch = {name: rebuild_ipc(desc) for name, desc in peer["scratch"].items()}
+        # A wave must fit the prefill process's step budget, not this engine's.
+        self._wave_tokens = peer["max_tokens"]
+        self._wave_requests = peer["max_requests"]
         self._conn = Client(pair_socket(offload.store_path, offload.gpu_rank), family="AF_UNIX")
 
     # ------------------------------------------------------------------
@@ -95,6 +98,11 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
     def pending_kv_import_count(self) -> int:
         """Prompts queued for, or being computed by, the prefill process."""
         return len(self._offloaded) + len(self._wave or ()) + len(self._prefilled)
+
+    @property
+    def max_prompt_tokens(self) -> int:
+        """Prompts are computed by the prefill process, within its step budget."""
+        return self._wave_tokens
 
     @property
     def has_admittable_kv_import(self) -> bool:
@@ -138,7 +146,10 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
 
     def _start_wave(self) -> None:
         context = self.context
-        rows = context.max_requests - context.total_request_count - len(self._prefilled)
+        rows = min(
+            self._wave_requests,
+            context.max_requests - context.total_request_count - len(self._prefilled),
+        )
         tokens = 0
         wave = []
         while self._offloaded and len(wave) < rows:
@@ -152,7 +163,7 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
                 raise NotImplementedError(
                     "prefill_offload recomputes whole prompts only; evicted decodes are unsupported"
                 )
-            if tokens + request.remaining_prompt_length > context.max_tokens and wave:
+            if tokens + request.remaining_prompt_length > self._wave_tokens and wave:
                 break
             try:
                 plan = context.plan_prefill(request)

@@ -67,7 +67,16 @@ class PrefillExecutor:
         self._ready = torch.cuda.Event.from_ipc_handle(
             torch.cuda.current_device(), engine_info["ready"]
         )
-        store.set("prefill", pickle.dumps(dict(scratch=scratch)))
+        store.set(
+            "prefill",
+            pickle.dumps(
+                dict(
+                    scratch=scratch,
+                    max_tokens=self.context.max_tokens,
+                    max_requests=self.context.max_requests,
+                )
+            ),
+        )
         self._conn = self._listener.accept()
 
     @staticmethod

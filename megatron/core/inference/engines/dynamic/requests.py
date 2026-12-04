@@ -397,7 +397,7 @@ class RequestIntakeMixin:
                 eod = -1
             request.sampling_params.termination_id = eod
 
-        if len(request.prompt_tokens) > self.context.max_tokens and not self.enable_chunked_prefill:
+        if len(request.prompt_tokens) > self.max_prompt_tokens and not self.enable_chunked_prefill:
             request.status = Status.FAILED
             request.add_event_error_nontransient(TokenOverflowError(request_id))
 
@@ -656,6 +656,11 @@ class RequestIntakeMixin:
         if computed_tokens <= 0:
             return 0
         return computed_tokens
+
+    @property
+    def max_prompt_tokens(self) -> int:
+        """Longest prompt a single prefill step can compute."""
+        return self.context.max_tokens
 
     def schedule_waiting_requests(self) -> None:
         """Try to schedule requests from the waiting pool."""
