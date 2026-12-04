@@ -30,10 +30,7 @@ print(",".join("GPU-" + str(torch.cuda.get_device_properties(i).uuid).removepref
 fi
 if [[ -z $CUDA_VISIBLE_DEVICES ]]; then echo "No visible CUDA device" >&2; exit 2; fi
 IFS=, read -ra devices <<< "$CUDA_VISIBLE_DEVICES"
-if (( ${#devices[@]} != 1 )); then
-    echo "Select one GPU UUID per shared HTTP replica." >&2
-    exit 2
-fi
+# Each role runs one expert-parallel rank per GPU; prefill and decode rank r share GPU r.
 workers=()
 started_mps=0
 rendezvous_dir=$(mktemp -d)
@@ -60,7 +57,7 @@ nvidia-cuda-mps-control <<< get_server_list > /dev/null
 for role in prefill decode; do
     "${PYTHON_EXECUTABLE:-python}" "$script_dir/mps_client.py" "$role" "${args[@]}" --exec \
         "${PYTHON_EXECUTABLE:-python}" -m torch.distributed.run --standalone \
-        --nproc-per-node=1 --module examples.inference.mps_http_server \
+        --nproc-per-node=${#devices[@]} --module examples.inference.mps_http_server \
         --shared-role "$role" --pair-store "$rendezvous_dir/store" &
     workers+=("$!")
 done
