@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 from torch import Tensor
@@ -45,6 +45,14 @@ class MambaSlotAllocator:
         ssm_states_dtype: Dtype for SSM state tensors.
         prefix_cache_registry: Host hash registry; the Mamba evict callback is wired here.
     """
+
+    @staticmethod
+    def _cache_buffer(shared, shape, dtype, device):
+        if shared is None:
+            return torch.zeros(shape, dtype=dtype, device=device)
+        if tuple(shared.shape) != tuple(shape) or shared.dtype != dtype:
+            raise ValueError("Incompatible shared Mamba prefix-cache buffer")
+        return shared
 
     def __init__(
         self,
@@ -109,15 +117,19 @@ class MambaSlotAllocator:
         # one slot per cached block boundary, reused across requests. Sized to
         # `max_slots`; the budget accounting in DynamicInferenceContext refers to
         # these as the "durable" buffers.
-        self.conv_states = torch.zeros(
+        # A co-resident prefill process maps the engine's cache instead of allocating one.
+        shared = getattr(context, "_shared_cache", None) or {}
+        self.conv_states = self._cache_buffer(
+            shared.get("mamba_cache_conv_states"),
             (num_mamba_layers, max_slots) + conv_states_shape,
-            dtype=conv_states_dtype,
-            device=gpu_device,
+            conv_states_dtype,
+            gpu_device,
         )
-        self.ssm_states = torch.zeros(
+        self.ssm_states = self._cache_buffer(
+            shared.get("mamba_cache_ssm_states"),
             (num_mamba_layers, max_slots) + ssm_states_shape,
-            dtype=ssm_states_dtype,
-            device=gpu_device,
+            ssm_states_dtype,
+            gpu_device,
         )
 
         # The host hash -> block_id map for Mamba-cached blocks lives on
@@ -351,13 +363,24 @@ class MambaSlotAllocator:
         """
         if not slots:
             return
-        device = self.conv_states.device
-        slot_tensor = torch.tensor(slots, dtype=torch.int64, device=device)
         # Lookup mamba indices from CPU bookkeeping, then move to GPU for state copy.
         req_tensor_cpu = torch.tensor(request_indices, dtype=torch.int64)
         mamba_indices = self.context.mamba_metadata.request_to_mamba_state_idx[
             req_tensor_cpu
         ].tolist()
+        self.store_from_live_slots(slots, mamba_indices)
+
+    def store_from_live_slots(self, slots: list, live_slots: list) -> None:
+        """Copy all layers from live recurrent-state slots to cache slots.
+
+        Args:
+            slots: List of cache slot indices.
+            live_slots: Live recurrent-state slot of each entry.
+        """
+        if not slots:
+            return
+        device = self.conv_states.device
+        slot_tensor = torch.tensor(slots, dtype=torch.int64, device=device)
         # ReplaySSM: the live SSM state is a lazy checkpoint that may lag behind the
         # ring buffer during decode. EOS-state saves, however, only ever happen for
         # requests that just finished prefill (see compute_and_store_offsets), whose
@@ -367,8 +390,8 @@ class MambaSlotAllocator:
         # step's commit, never between the forward pass and the commit).
         replay = getattr(self.context, "mamba_replay", None)
         if replay is not None:
-            replay.assert_rings_empty([m for m in mamba_indices if m >= 0])
-        mamba_idx_tensor = torch.tensor(mamba_indices, dtype=torch.int64, device=device)
+            replay.assert_rings_empty([m for m in live_slots if m >= 0])
+        mamba_idx_tensor = torch.tensor(live_slots, dtype=torch.int64, device=device)
         # Fancy-indexed copy (2 kernel launches instead of 2E)
         self.conv_states[:, slot_tensor] = self.context.mamba_conv_states[:, mamba_idx_tensor]
         self.ssm_states[:, slot_tensor] = self.context.mamba_ssm_states[:, mamba_idx_tensor]
@@ -390,6 +413,14 @@ class MambaSlotAllocator:
         self.context.mamba_conv_states[:, mamba_idx].copy_(self.conv_states[:, slot])
         self.context.mamba_ssm_states[:, mamba_idx].copy_(self.ssm_states[:, slot])
         return True
+
+    def restore_slots_to_live(self, cache_slots: list, live_slots: list) -> None:
+        """Copy all layers from prefix-cache slots to live recurrent-state slots."""
+        device = self.conv_states.device
+        src = torch.tensor(cache_slots, dtype=torch.int64, device=device)
+        dst = torch.tensor(live_slots, dtype=torch.int64, device=device)
+        self.context.mamba_conv_states[:, dst] = self.conv_states[:, src]
+        self.context.mamba_ssm_states[:, dst] = self.ssm_states[:, src]
 
     # =========================================================================
     # Hash registration
@@ -422,6 +453,64 @@ class MambaSlotAllocator:
         if collected is None:
             return
         intermediate_bids, src_offsets, eos_bids, eos_ctx_indices, all_hashes = collected
+        self._commit(
+            intermediate_bids,
+            src_offsets,
+            eos_bids,
+            eos_ctx_indices,
+            all_hashes,
+            self._copy_intermediate_to_cache,
+            self.store_from_live_batch,
+        )
+        self.context.mamba_metadata.clear_intermediate_state(self.context)
+
+    def commit_states(
+        self,
+        intermediate_bids: list,
+        src_offsets: list,
+        eos_bids: list,
+        eos_live_slots: list,
+        intermediate_ssm: Tensor,
+        intermediate_conv: Tensor,
+    ) -> None:
+        """Commit states another process's prefill forward extracted into shared buffers.
+
+        Args:
+            intermediate_bids: Blocks whose state the forward extracted mid-prompt.
+            src_offsets: Rows of the extraction buffers holding those states.
+            eos_bids: Blocks whose state is a request's live state after its prompt.
+            eos_live_slots: Live recurrent-state slots holding those EOS states.
+            intermediate_ssm, intermediate_conv: The forward's extraction buffers.
+        """
+        if not intermediate_bids and not eos_bids:
+            return
+        pc_state = self.context.kv_block_allocator.pc_state
+        bids = torch.tensor(
+            intermediate_bids + eos_bids, dtype=torch.int64, device=pc_state.block_hashes.device
+        )
+        self._commit(
+            intermediate_bids,
+            src_offsets,
+            eos_bids,
+            eos_live_slots,
+            pc_state.block_hashes[bids].tolist(),
+            lambda src, slots: self._copy_intermediate_to_cache(
+                src, slots, intermediate_ssm, intermediate_conv
+            ),
+            self.store_from_live_slots,
+        )
+
+    def _commit(
+        self,
+        intermediate_bids,
+        src_offsets,
+        eos_bids,
+        eos_ctx_indices,
+        all_hashes,
+        copy_intermediate,
+        store_eos,
+    ) -> None:
+        """Allocate cache slots for committed blocks, copy their states and register them."""
 
         # These snapshots only improve future cache hits; the active requests
         # continue from their live Mamba state if durable capacity is exhausted.
@@ -441,7 +530,6 @@ class MambaSlotAllocator:
                     kept_indices.append(index)
 
             if not kept_indices:
-                self.context.mamba_metadata.clear_intermediate_state(self.context)
                 return
 
             all_bids = [all_bids[index] for index in kept_indices]
@@ -456,15 +544,13 @@ class MambaSlotAllocator:
             n_intermediate = len(src_offsets)
 
         # Copy intermediate states from output buffers to cache
-        self._copy_intermediate_to_cache(src_offsets, all_slots[:n_intermediate])
+        copy_intermediate(src_offsets, all_slots[:n_intermediate])
 
         # Copy EOS states from live buffers to cache
-        self.store_from_live_batch(all_slots[n_intermediate:], eos_ctx_indices)
+        store_eos(all_slots[n_intermediate:], eos_ctx_indices)
 
         # Register hashes for all committed blocks
         self.register_block_hashes_batch(all_bids, all_hashes)
-
-        self.context.mamba_metadata.clear_intermediate_state(self.context)
 
     def _collect_commit_data(self):
         """Pull the metadata's commit records and the KV-side block hashes.
@@ -493,23 +579,34 @@ class MambaSlotAllocator:
 
         return intermediate_bids, src_offsets, eos_bids, eos_ctx_indices, all_hashes
 
-    def _copy_intermediate_to_cache(self, src_offsets: list, slots: list) -> None:
-        """Copy intermediate states from metadata's GPU buffers to cache slots.
+    def _copy_intermediate_to_cache(
+        self,
+        src_offsets: list,
+        slots: list,
+        intermediate_ssm: Optional[Tensor] = None,
+        intermediate_conv: Optional[Tensor] = None,
+    ) -> None:
+        """Copy intermediate states from a forward's GPU buffers to cache slots.
 
         Uses fancy-indexed GPU D2D copy (2 kernel launches instead of 2N).
 
         Args:
-            src_offsets: Source indices into metadata's intermediate buffers.
+            src_offsets: Source indices into the intermediate buffers.
             slots: Destination cache slot indices.
+            intermediate_ssm, intermediate_conv: The buffers; default to this
+                context's own Mamba metadata buffers.
         """
         if not src_offsets:
             return
         metadata = self.context.mamba_metadata
+        if intermediate_ssm is None:
+            intermediate_ssm = metadata.intermediate_ssm_out
+            intermediate_conv = metadata.intermediate_conv_out
         device = self.ssm_states.device
         src_idx = torch.tensor(src_offsets, dtype=torch.int64, device=device)
         dst_idx = torch.tensor(slots, dtype=torch.int64, device=device)
-        self.ssm_states[:, dst_idx] = metadata.intermediate_ssm_out[:, src_idx]
-        self.conv_states[:, dst_idx] = metadata.intermediate_conv_out[:, src_idx]
+        self.ssm_states[:, dst_idx] = intermediate_ssm[:, src_idx]
+        self.conv_states[:, dst_idx] = intermediate_conv[:, src_idx]
 
     # =========================================================================
     # Reset

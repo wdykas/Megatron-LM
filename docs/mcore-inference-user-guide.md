@@ -872,47 +872,35 @@ yet covered — notably video, audio, and pipeline parallelism.
 
 ## Disaggregated Prefill and Decode
 
-### Same-GPU MPS HTTP serving
+### Co-resident prefill and decode on MPS
 
-The shared launcher starts a persistent prefill process and decode process on
-every visible GPU. On each GPU both processes use the same checkpoint weights,
-attention KV pages and hybrid recurrent state through CUDA IPC. Each role forms
-its own expert-parallel group with one rank per GPU. Prefill owns the page pool
-and its prefix cache: it reuses cached prefix pages and recurrent state, computes
-only the unmatched suffix and writes directly into pages the decoder then
-continues. A CUDA event publishes the first tokens while decode keeps serving
-earlier requests. Decode rank 0 serves Megatron's text and chat HTTP endpoints
-and routes each request by prefix affinity and load.
+Prefill and decode can also run as two processes on every GPU under CUDA MPS,
+sharing one copy of the weights and of the KV pages and recurrent-state buffers
+through CUDA IPC. Each GPU runs a native server rank (scheduling, prefix cache,
+decode forwards) and a prefill process. For each wave of new prompts the server
+plans pages, prefix-cache hits and recurrent-state slots, and the prefill
+process computes those prompts in place while the server keeps decoding.
+Finished prompts join the decode batch without copying any state.
 
-Pass the same model and dynamic batching arguments you would give the native
-server, with one expert-parallel rank per visible GPU:
+The server keeps one expert-parallel rank per GPU. Prefill can use a smaller
+expert-parallel size, as replicas whose ranks own a superset of the experts the
+decode rank on the same GPU serves:
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0,1,2,3
-bash examples/inference/run_mps_prefill_decode.sh "${MODEL_ARGS[@]}" \
+bash examples/inference/run_mps_server.sh "${MODEL_ARGS[@]}" \
     --expert-model-parallel-size 4 --inference-dynamic-batching-prefix-caching \
-    --host 127.0.0.1 --port 5000 \
-    --prefill-priority normal --decode-priority normal
+    --prefill-expert-model-parallel-size 2 \
+    --prefill-priority normal --decode-priority normal --port 5000
 ```
 
-The shared launcher starts a private MPS daemon and closes it when the workers
-exit. To use an existing daemon, set `CUDA_MPS_PIPE_DIRECTORY` and select
-the devices by physical GPU UUID.
+Run the launcher once per node; for several nodes set `NNODES`, `NODE_RANK`,
+`MASTER_ADDR` and `MASTER_PORT`. The launcher starts a private MPS daemon on its
+node and stops it when the workers exit. Clients use the server's usual HTTP
+endpoints on the first node.
 
-After `GET /health` returns ready, point a client at
-`http://127.0.0.1:5000/v1`. Both completion endpoints support streaming.
-
-```bash
-curl -sS http://127.0.0.1:5000/v1/completions \
-    -H 'Content-Type: application/json' \
-    -d '{"model":"EMPTY","prompt":"The capital of France is","temperature":0,"max_tokens":16}'
-```
-
-This HTTP path targets BF16 MoE models with prepared grouped expert weights at
-TP1. Set `--checkpoint-model-prefix` for checkpoints with nested key names.
-Generation supports sampling, EOS and explicit stop token IDs. Speculative
-decoding must be disabled. Each request must fit in one prefill batch and in
-the cache through its requested output length.
+This mode requires prefix caching and TP1, and does not support speculative
+decoding, chunked prefill or prompt log-probs.
 
 ### Native HTTP serving on separate GPUs
 

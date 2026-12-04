@@ -22,9 +22,11 @@ sys.path.append(
 )
 
 from megatron.core.inference.apis import MegatronAsyncLLM, ServeConfig
+from megatron.core.inference.config import PrefillOffloadConfig
 from megatron.core.inference.shards import build_inference_pg_collections_for_shards
 from megatron.core.inference.shards_spec import spec_declares_disaggregation
 from megatron.core.utils import configure_nvtx_profiling
+from megatron.inference.mps import build_engine_model
 from megatron.inference.utils import (
     add_inference_args,
     get_inference_config_from_model_and_args,
@@ -82,6 +84,13 @@ def add_serve_args(parser: ArgumentParser) -> ArgumentParser:
         action="store_true",
         help="Avoid returning prompt token IDs by default for pure serving.",
     )
+    group.add_argument(
+        "--mps-prefill-store",
+        type=str,
+        default=None,
+        help="Pair each rank with a co-resident prefill process on its GPU (see "
+        "examples/inference/run_mps_server.sh). Node-local rendezvous file path.",
+    )
     return parser
 
 
@@ -93,11 +102,19 @@ def _build_model_and_inference_config(args):
         shards = build_inference_pg_collections_for_shards(world_size, args.inference_shards)
         local_shard = next(shard for shard in shards if shard.pg_collection is not None)
         model = get_model_for_inference(
-            pg_collection=local_shard.pg_collection,
-            checkpoint_group=local_shard.process_group,
+            pg_collection=local_shard.pg_collection, checkpoint_group=local_shard.process_group
         )
         inference_config = get_inference_config_from_model_and_args(model, args)
         inference_config.pg_collection = local_shard.pg_collection
+        return model, inference_config
+
+    if args.mps_prefill_store is not None:
+        # Weights, KV pages and recurrent state are shared with the prefill process.
+        model = build_engine_model(args, args.mps_prefill_store)
+        inference_config = get_inference_config_from_model_and_args(model, args)
+        inference_config.prefill_offload = PrefillOffloadConfig(
+            store_path=args.mps_prefill_store, gpu_rank=dist.get_rank()
+        )
         return model, inference_config
 
     model = get_model_for_inference()
@@ -144,7 +161,9 @@ def main():
     # Temporary args/config duplication during the training-loop refactor:
     # migrated settings use config; remaining settings still use legacy args.
     cfg = get_run_config()
-    if (cfg.profiling.use_nsys_profiler or cfg.profiling.use_pytorch_profiler) and cfg.profiling.nvtx_ranges:
+    if (
+        cfg.profiling.use_nsys_profiler or cfg.profiling.use_pytorch_profiler
+    ) and cfg.profiling.nvtx_ranges:
         configure_nvtx_profiling(True)
 
     tokenizer = get_tokenizer()

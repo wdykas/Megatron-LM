@@ -68,6 +68,15 @@ def build_dynamic_inference_engine(
     disaggregated = inference_config.disaggregation_shards is not None
     if disaggregated and not inference_config.enable_prefix_caching:
         raise ValueError("disaggregated inference requires prefix caching")
+    if inference_config.prefill_offload is not None:
+        if disaggregated:
+            raise ValueError("prefill_offload and disaggregation_shards are mutually exclusive")
+        from megatron.core.inference.mps.prefill_offload import PrefillOffloadEngine
+
+        if engine_cls is None:
+            engine_cls = PrefillOffloadEngine
+        elif not issubclass(engine_cls, PrefillOffloadEngine):
+            raise ValueError("prefill_offload requires a PrefillOffloadEngine subclass")
     if engine_cls is None:
         engine_cls = DisaggDynamicInferenceEngine if disaggregated else DynamicInferenceEngine
     elif disaggregated and not issubclass(engine_cls, DisaggDynamicInferenceEngine):

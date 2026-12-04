@@ -1,0 +1,254 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""A dynamic inference engine whose prompt prefills run in a co-resident process.
+
+Both processes run on the same GPU under CUDA MPS and address one copy of the KV
+pages and recurrent-state buffers. The engine keeps scheduling, page allocation, the
+prefix cache and the request lifecycle, and runs decode forwards only. For each wave
+of new prompts it plans pages and recurrent-state slots (`DynamicInferenceContext.
+plan_prefill`) and sends the plans to its prefill process, which computes them in
+place while the engine keeps decoding. Finished prompts join the decode batch through
+the same admission path a KV handoff uses.
+"""
+
+import pickle
+from collections import deque
+from dataclasses import replace
+from datetime import timedelta
+from multiprocessing.connection import Client
+
+import torch
+import torch.distributed as dist
+
+from megatron.core.inference.contexts.dynamic_context import ContextOverflowError
+from megatron.core.inference.disaggregation.decode_admission import (
+    additional_decode_blocks,
+    admit_prefilled_decode,
+    can_admit_prefilled_decode,
+)
+from megatron.core.inference.engines.dynamic.engine import DynamicInferenceEngine
+from megatron.core.inference.inference_request import (
+    DynamicInferenceEvent,
+    DynamicInferenceEventType,
+    Status,
+)
+from megatron.core.inference.mps.ipc import inference_state_arenas, ipc, rebuild_ipc
+
+
+def pair_store(store_path: str, gpu_rank: int) -> dist.PrefixStore:
+    """The node-local store an engine and its prefill process rendezvous through."""
+    store = dist.PrefixStore(f"gpu{gpu_rank}", dist.FileStore(store_path, -1))
+    # Covers the partner loading the checkpoint and capturing its CUDA graphs.
+    store.set_timeout(timedelta(hours=1))
+    return store
+
+
+def pair_socket(store_path: str, gpu_rank: int) -> str:
+    """The node-local socket the engine sends prefill waves over."""
+    return f"{store_path}.{gpu_rank}.sock"
+
+
+class PrefillOffloadEngine(DynamicInferenceEngine):
+    """Decode-only engine paired with a prefill process that shares its memory."""
+
+    # The prefill process's expert-parallel dummy forwards use the reserved slot, so they
+    # never write a recurrent-state slot that belongs to a live request.
+    requires_recurrent_state_dummy_slot = True
+
+    def __init__(self, controller, context):
+        config = context.config
+        offload = config.prefill_offload
+        if context.num_speculative_tokens:
+            raise ValueError("prefill_offload does not support speculative decoding")
+        if not context.enable_prefix_caching:
+            raise ValueError("prefill_offload requires prefix caching")
+        if config.enable_chunked_prefill:
+            raise ValueError("prefill_offload prefills whole prompts; disable chunked prefill")
+        super().__init__(controller, context)
+        self._offloaded = deque()  # request ids waiting for a prefill wave
+        self._wave = None  # [(request_id, plan)] the prefill process is computing
+        self._prefilled = deque()  # (request_id, plan, first_token) ready for decode
+
+        # Hand the prefill process this engine's KV and recurrent-state memory, then map
+        # the buffers its forward extracts prefix-cache states into.
+        store = pair_store(offload.store_path, offload.gpu_rank)
+        self._ready = torch.cuda.Event(interprocess=True)
+        self._ready.record()
+        store.set(
+            "engine",
+            pickle.dumps(
+                dict(
+                    arenas={n: ipc(t) for n, t in inference_state_arenas(context).items()},
+                    ready=self._ready.ipc_handle(),
+                )
+            ),
+        )
+        peer = pickle.loads(store.get("prefill"))
+        self._scratch = {name: rebuild_ipc(desc) for name, desc in peer["scratch"].items()}
+        self._conn = Client(pair_socket(offload.store_path, offload.gpu_rank), family="AF_UNIX")
+
+    # ------------------------------------------------------------------
+    # Engine-loop hooks
+    # ------------------------------------------------------------------
+
+    @property
+    def pending_kv_import_count(self) -> int:
+        """Prompts queued for, or being computed by, the prefill process."""
+        return len(self._offloaded) + len(self._wave or ()) + len(self._prefilled)
+
+    @property
+    def has_admittable_kv_import(self) -> bool:
+        """Whether a prefilled prompt is waiting at the decode admission point."""
+        return bool(self._prefilled)
+
+    def schedule_requests(self) -> int:
+        """Receive requests, collect the finished wave and start the next one."""
+        result = super().schedule_requests()
+        self._collect_wave()
+        # Every new or evicted prompt goes to the prefill process, so the engine's own
+        # admission path only ever sees prefilled requests.
+        self._offloaded.extend(self.waiting_request_ids)
+        self.waiting_request_ids.clear()
+        if self._wave is None:
+            self._start_wave()
+        return result
+
+    def schedule_waiting_requests(self) -> None:
+        """Admit prefilled prompts into the decode batch."""
+        context = self.context
+        while self._prefilled and can_admit_prefilled_decode(context, 1):
+            request_id, plan, token = self._prefilled[0]
+            request = self.get_request(request_id)
+            count = additional_decode_blocks(
+                len(request.prompt_tokens), 1, context.block_size_tokens
+            )
+            continuation = []
+            if count:
+                blocks = context.kv_block_allocator.allocate_memory_blocks(count)
+                if blocks is None:
+                    return
+                continuation = blocks.tolist()
+                context._initialize_mha_value_pages(continuation)
+            self._prefilled.popleft()
+            self._admit(request, plan, token, continuation)
+
+    # ------------------------------------------------------------------
+    # Prefill waves
+    # ------------------------------------------------------------------
+
+    def _start_wave(self) -> None:
+        context = self.context
+        rows = context.max_requests - context.total_request_count - len(self._prefilled)
+        tokens = 0
+        wave = []
+        while self._offloaded and len(wave) < rows:
+            request = self.get_request(self._offloaded[0])
+            if request.sampling_params.num_tokens_to_generate <= len(request.generated_tokens):
+                # Aborted before its prefill started.
+                self._offloaded.popleft()
+                self._complete_without_forward(request)
+                continue
+            if request.finished_chunk_token_count or request.generated_tokens:
+                raise NotImplementedError(
+                    "prefill_offload recomputes whole prompts only; evicted decodes are unsupported"
+                )
+            if tokens + request.remaining_prompt_length > context.max_tokens and wave:
+                break
+            try:
+                plan = context.plan_prefill(request)
+            except ContextOverflowError:
+                break
+            self._offloaded.popleft()
+            wave.append((request.request_id, plan))
+            tokens += plan.match.effective_prefill_chunk_length
+        if not wave:
+            return
+        # The prefill process waits for this engine's page initialization and
+        # prefix-cache commits before writing the same memory.
+        self._ready.record()
+        messages = []
+        for request_id, plan in wave:
+            request = self.get_request(request_id)
+            # Plain lists only: tensors would be pickled through shared memory.
+            blocks = plan.new_block_ids.tolist() if plan.new_block_ids is not None else None
+            messages.append(
+                (
+                    request_id,
+                    request.prompt_tokens.tolist(),
+                    request.sampling_params,
+                    request.precomputed_block_hashes,
+                    replace(plan, new_block_ids=blocks),
+                )
+            )
+        self._conn.send(messages)
+        self._wave = wave
+
+    def _collect_wave(self) -> None:
+        if self._wave is None or not self._conn.poll():
+            return
+        first_tokens, commit = self._conn.recv()
+        context = self.context
+        for (request_id, plan), token in zip(self._wave, first_tokens, strict=True):
+            # The prefill process has written these blocks; let later prompts reuse them.
+            context.register_prefill_plan(self.get_request(request_id), plan)
+            self._prefilled.append((request_id, plan, token))
+        if context.mamba_slot_allocator is not None:
+            context.mamba_slot_allocator.commit_states(
+                *commit, self._scratch["intermediate_ssm"], self._scratch["intermediate_conv"]
+            )
+        self._wave = None
+
+    # ------------------------------------------------------------------
+    # Decode admission
+    # ------------------------------------------------------------------
+
+    def _admit(self, request, plan, token, continuation) -> None:
+        """Record a prompt's first token and add it to the decode batch."""
+        prompt_blocks = list(plan.match.matched_block_ids)
+        if plan.new_block_ids is not None:
+            prompt_blocks += plan.new_block_ids.tolist()
+        if request.sampling_params.num_tokens_to_generate > 0:
+            request.generated_tokens.append(token)
+            if self.track_generated_token_events:
+                event = request.add_event_generated_token(token)
+            else:
+                event = DynamicInferenceEvent(
+                    type=DynamicInferenceEventType.GENERATED_TOKEN, payload={"token_id": token}
+                )
+            request.ttft = event.timestamp - request.event_add_engine.timestamp
+            stop_word_hit = False
+            if request.stop_word_ids:
+                stop_word_hit, _, _ = self._check_stop_words_for_request_post_append(request)
+            if token in self._terminating_token_ids(request) or stop_word_hit:
+                request.finish_reason = "stop"
+        finished = request.finish_reason == "stop" or (
+            len(request.generated_tokens) >= request.sampling_params.num_tokens_to_generate
+        )
+        if finished:
+            blocks = prompt_blocks + continuation
+            self.context.kv_block_allocator.release_memory_blocks(
+                torch.tensor(blocks, dtype=torch.int32, device="cpu")
+            )
+            if plan.mamba_idx is not None:
+                self.context.mamba_metadata.free_slot(plan.mamba_idx)
+            self._complete_without_forward(request)
+            return
+        admit_prefilled_decode(
+            self.context,
+            request,
+            prompt_blocks,
+            continuation,
+            [token],
+            ssm_state_idx=plan.mamba_idx,
+        )
+        if self.use_coordinator and self.is_mp_coordinator:
+            self._try_send_streaming_partials()
+
+    def _complete_without_forward(self, request) -> None:
+        entry = self.requests.pop(request.request_id)
+        self._set_finish_reason(request)
+        request.generated_length = len(request.generated_tokens)
+        request.status = Status.COMPLETED
+        self._complete_request(entry, reply_now=True)
+        if self.use_coordinator and self.is_mp_coordinator:
+            self._partial_emit_lengths.pop(request.request_id, None)

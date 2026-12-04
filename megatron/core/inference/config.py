@@ -491,6 +491,22 @@ class MultimodalPromptConfig:
 
 
 @dataclass
+class PrefillOffloadConfig:
+    """Pairing of an engine with a co-resident prefill process on the same GPU.
+
+    The prefill process maps the engine's KV pages and recurrent-state buffers over
+    CUDA IPC and runs every prompt prefill the engine plans; the engine runs only
+    decode forwards. Both processes rendezvous through a node-local file store.
+    """
+
+    store_path: str
+    """Node-local `torch.distributed.FileStore` path shared with the prefill process."""
+
+    gpu_rank: int
+    """Global rank of this engine's GPU; selects its prefill partner."""
+
+
+@dataclass
 class InferenceConfig:
     """
     Config for inference.
@@ -794,6 +810,13 @@ class InferenceConfig:
 
     kv_transport_backend: Literal["nixl", "nccl"] = "nixl"
     """Backend for disaggregated KV and recurrent-state transfers."""
+
+    prefill_offload: Optional[PrefillOffloadConfig] = None
+    """Run prompt prefills in a co-resident process that shares this engine's memory.
+
+    The engine keeps scheduling, page allocation and the prefix cache, and runs decode
+    forwards only. Independent of `disaggregation_shards`.
+    """
 
     disaggregation_role: Optional[Literal["prefill", "decode"]] = None
     """This engine's side of a prefill/decode split, or None when not disaggregated.

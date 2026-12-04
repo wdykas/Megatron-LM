@@ -1,12 +1,88 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Local views of BF16 MoE weights for co-resident inference workers with nested EP groups."""
+"""CUDA IPC sharing of weights and inference state between co-resident MPS processes."""
+
+import fcntl
+import os
+import subprocess
+import time
 
 import torch
+import torch.distributed as dist
 from torch.multiprocessing import reductions
 
-from examples.inference.shared_prefill_decode import ipc, model_tensors
+from megatron.core.inference.utils import InferenceMode
 from megatron.core.transformer.moe.experts import InferenceGroupedMLP
+
+
+def ipc(tensor):
+    """Describe a CUDA tensor for `rebuild_ipc` in another process on the same GPU.
+
+    The descriptor holds the shape, stride, storage offset and an IPC memory handle;
+    serializing it never serializes tensor payload bytes.
+    """
+    if not tensor.is_cuda:
+        raise ValueError("Only CUDA storage can be exported to the peer")
+    rebuild, descriptor = reductions.reduce_tensor(tensor.detach())
+    assert rebuild is reductions.rebuild_cuda_tensor
+    return descriptor
+
+
+def rebuild_ipc(descriptor):
+    """Map a tensor described by `ipc` in this process."""
+    return reductions.rebuild_cuda_tensor(*descriptor)
+
+
+def inference_state_arenas(context) -> dict:
+    """The KV and recurrent-state buffers a co-resident process maps from `context`.
+
+    Names match `DynamicInferenceContext._cache_tensor`, so a context built with
+    `shared_cache=` this mapping binds the same memory before CUDA graph capture.
+    """
+    names = ("memory_buffer", "dsa_memory_buffer", "mamba_conv_states", "mamba_ssm_states")
+    arenas = {n: getattr(context, n) for n in names if getattr(context, n, None) is not None}
+    allocator = getattr(context, "mamba_slot_allocator", None)
+    if allocator is not None:
+        arenas["mamba_cache_conv_states"] = allocator.conv_states
+        arenas["mamba_cache_ssm_states"] = allocator.ssm_states
+    return arenas
+
+
+def model_tensors(model):
+    return dict(model.named_parameters(remove_duplicate=False)) | dict(
+        model.named_buffers(remove_duplicate=False)
+    )
+
+
+def verify_mps_client(role: str, attempts: int = 10) -> None:
+    """Check that this process attached to the MPS daemon after CUDA initialization.
+
+    A reachable daemon alone is insufficient: a process that initialized CUDA before
+    the daemon started runs outside MPS. Queries from concurrent workers are
+    serialized, and a just-attached client may take a moment to be listed.
+    """
+
+    def control(command):
+        output = subprocess.check_output(
+            ["nvidia-cuda-mps-control"], input=command + "\n", text=True
+        )
+        return [int(line) for line in output.splitlines() if line.strip().isdigit()]
+
+    lock_path = os.path.join(os.environ.get("CUDA_MPS_PIPE_DIRECTORY", "/tmp"), "verify.lock")
+    with open(lock_path, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for attempt in range(attempts):
+            for server in control("get_server_list"):
+                if os.getpid() in control(f"get_client_list {server}"):
+                    gpu = torch.cuda.get_device_properties(torch.cuda.current_device()).uuid
+                    print(
+                        f"MPS {role} rank={dist.get_rank()} gpu={gpu} client={os.getpid()} "
+                        f"server={server}",
+                        flush=True,
+                    )
+                    return
+            time.sleep(0.2)
+    raise RuntimeError(f"The {role} worker is not attached to the selected MPS daemon")
 
 
 def prefill_device_order(prefill_ep: int, decode_ep: int) -> list[int]:
@@ -33,18 +109,20 @@ def local_decode_weights(
     The caller serializes each underlying storage once, including for a nonzero
     view offset, and imports the descriptors on the same physical device.
     """
+    for module in model.modules():
+        if isinstance(module, InferenceGroupedMLP) and not module._concatenated_weights_built:
+            # Build the stacked expert buffers the grouped GEMM reads, as the first
+            # inference forward would; the decoder maps these buffers.
+            InferenceMode.set_active()
+            module.build_inference_weights()
     tensors = model_tensors(model)
     groups = 0
     expert_bytes = 0
     for prefix, module in model.named_modules():
         if not isinstance(module, InferenceGroupedMLP):
             continue
-        if (
-            not module._concatenated_weights_built
-            or module._uses_mxfp8_weights
-            or module._nvfp4_recipe is not None
-        ):
-            raise ValueError("Prepare native BF16 expert buffers before exporting them")
+        if module._uses_mxfp8_weights or module._nvfp4_recipe is not None:
+            raise ValueError("Only BF16 expert weights can be shared with the decoder")
         owner_ep = module.ep_group.size()
         owner_count = module.num_local_experts
         total = owner_ep * owner_count

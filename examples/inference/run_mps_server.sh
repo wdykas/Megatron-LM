@@ -2,22 +2,24 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Start a single-node pair of Megatron inference workers on CUDA MPS.
+# Serve with a prefill process and a decode engine on every GPU, sharing one copy of
+# the weights and of the KV and recurrent-state memory through CUDA MPS.
+#
+#   bash examples/inference/run_mps_server.sh MODEL_ARGS... \
+#       --expert-model-parallel-size GPUS --inference-dynamic-batching-prefix-caching \
+#       [--prefill-expert-model-parallel-size N] [--prefill-priority normal] [--port 5000]
+#
+# Run once per node. For several nodes set NNODES, NODE_RANK, MASTER_ADDR and
+# MASTER_PORT; the prefill and engine jobs rendezvous on MASTER_PORT and MASTER_PORT+1.
+# Every engine rank serves decode with one expert rank per GPU (expert-model-parallel
+# size = total GPUs); prefill replicas may use a smaller expert-parallel size.
 set -euo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-if [[ ${1:-} == --help ]]; then
-    echo "Start the shared HTTP server: $0 MODEL_ARGS... [--host HOST] [--port PORT]"
+repo=$(cd -- "$script_dir/../.." && pwd)
+if (( $# == 0 )) || [[ $1 == --help ]]; then
+    sed -n '5,16p' "${BASH_SOURCE[0]}"
     exec "${PYTHON_EXECUTABLE:-python}" "$script_dir/mps_client.py" --help
-fi
-args=()
-for arg in "$@"; do
-    [[ $arg != --serve ]] || continue
-    args+=("$arg")
-done
-if (( $# == 0 )); then
-    echo "Usage: bash $0 MODEL_ARGS... [--host HOST] [--port PORT]" >&2
-    exit 2
 fi
 # Resolve ordinals using CUDA's actual visibility (including the allocation mask).
 # Physical UUIDs remain unambiguous when the MPS daemon remaps devices.
@@ -30,7 +32,7 @@ print(",".join("GPU-" + str(torch.cuda.get_device_properties(i).uuid).removepref
 fi
 if [[ -z $CUDA_VISIBLE_DEVICES ]]; then echo "No visible CUDA device" >&2; exit 2; fi
 IFS=, read -ra devices <<< "$CUDA_VISIBLE_DEVICES"
-# Each role runs one expert-parallel rank per GPU; prefill and decode rank r share GPU r.
+
 workers=()
 started_mps=0
 rendezvous_dir=$(mktemp -d)
@@ -54,11 +56,21 @@ if [[ -z ${CUDA_MPS_PIPE_DIRECTORY:-} ]]; then
 fi
 nvidia-cuda-mps-control <<< get_server_list > /dev/null
 
+port=${MASTER_PORT:-29500}
+store=$rendezvous_dir/store
+cd "$repo"
 for role in prefill decode; do
-    "${PYTHON_EXECUTABLE:-python}" "$script_dir/mps_client.py" "$role" "${args[@]}" --exec \
-        "${PYTHON_EXECUTABLE:-python}" -m torch.distributed.run --standalone \
-        --nproc-per-node=${#devices[@]} --module examples.inference.mps_http_server \
-        --shared-role "$role" --pair-store "$rendezvous_dir/store" &
+    if [[ $role == prefill ]]; then entry=examples/inference/mps_prefill_worker.py
+    else entry=examples/inference/launch_inference_server.py; fi
+    if (( ${NNODES:-1} > 1 )); then
+        topology=(--nnodes="$NNODES" --node-rank="$NODE_RANK" --master-addr="$MASTER_ADDR" --master-port="$port")
+    else
+        topology=(--standalone)
+    fi
+    port=$((port + 1))
+    "${PYTHON_EXECUTABLE:-python}" "$script_dir/mps_client.py" "$role" "$@" --exec \
+        "${PYTHON_EXECUTABLE:-python}" -m torch.distributed.run "${topology[@]}" \
+        --nproc-per-node="${#devices[@]}" "$entry" --mps-prefill-store "$store" &
     workers+=("$!")
 done
 wait -n -p first_exit "${workers[@]}"

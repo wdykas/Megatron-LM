@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Apply per-role MPS settings before starting torchrun and its CUDA clients."""
+"""Apply per-role MPS settings and expert parallelism, then start the role's workers."""
 
 import argparse
 import os
@@ -46,6 +46,14 @@ def policy_parser():
             metavar="{normal,below-normal}",
             help=f"MPS client priority for {role} (default normal, also accepts 0 or 1)",
         )
+    parser.add_argument(
+        "--prefill-expert-model-parallel-size",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Expert-parallel size of each prefill replica (default: one rank per GPU). "
+        "Must divide the GPU count; the engine always runs one expert rank per GPU.",
+    )
     return parser
 
 
@@ -71,6 +79,11 @@ def main(argv):
         ):
             os.environ.pop(key, None)
     else:
+        if role == "prefill" and settings.prefill_expert_model_parallel_size:
+            forwarded += [
+                "--expert-model-parallel-size",
+                str(settings.prefill_expert_model_parallel_size),
+            ]
         percent = getattr(settings, f"{role}_sm_percent")
         priority = getattr(settings, f"{role}_priority")
         os.environ["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] = str(percent)
