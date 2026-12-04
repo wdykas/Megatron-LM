@@ -157,9 +157,8 @@ class LiveRequests:
         if params.termination_id is None:
             params.termination_id = getattr(self.tokenizer, "eod", -1)
         error = None
-        if not tokens or any(
-            type(i) is not int or not 0 <= i < self.tokenizer.vocab_size for i in tokens
-        ):
+        vocab_size = self.tokenizer.vocab_size
+        if not tokens or any(type(i) is not int or not 0 <= i < vocab_size for i in tokens):
             error = "Invalid prompt token IDs"
         elif len(tokens) > self.ctx.max_tokens or budget < 1 or len(tokens) + budget > self.limit:
             error = "MaxSequenceLengthOverflowError: prompt or output exceeds the configured limit"
@@ -167,7 +166,7 @@ class LiveRequests:
             math.isfinite(params.temperature)
             and params.temperature >= 0
             and 0 <= params.top_p <= 1
-            and 0 <= params.top_k <= self.tokenizer.vocab_size
+            and 0 <= params.top_k <= vocab_size
         ):
             error = "Invalid temperature, top_p or top_k"
         elif (
