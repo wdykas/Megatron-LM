@@ -125,20 +125,20 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
         """Admit prefilled prompts into the decode batch."""
         context = self.context
         while self._prefilled and can_admit_prefilled_decode(context, 1):
-            request_id, blocks, mamba_idx, token = self._prefilled[0]
+            request_id, prompt_blocks, mamba_idx, token = self._prefilled[0]
             request = self.get_request(request_id)
             count = additional_decode_blocks(
                 len(request.prompt_tokens), 1, context.block_size_tokens
             )
             continuation = []
             if count:
-                blocks = context.kv_block_allocator.allocate_memory_blocks(count)
-                if blocks is None:
+                allocated = context.kv_block_allocator.allocate_memory_blocks(count)
+                if allocated is None:
                     return
-                continuation = blocks.tolist()
+                continuation = allocated.tolist()
                 context._initialize_mha_value_pages(continuation)
             self._prefilled.popleft()
-            self._admit(request, blocks, mamba_idx, token, continuation)
+            self._admit(request, prompt_blocks, mamba_idx, token, continuation)
 
     # ------------------------------------------------------------------
     # Prefill waves
@@ -173,6 +173,11 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
             ):
                 break
             prior, mamba_idx = self._chunked.get(request.request_id, ([], None))
+            if request.finished_chunk_token_count and not prior:
+                raise RuntimeError(
+                    f"Request {request.request_id} resumes at token "
+                    f"{request.finished_chunk_token_count} without its earlier chunks"
+                )
             start = request.finished_chunk_token_count
             matched_prefix_blocks = request.num_matched_prefix_blocks
             try:
