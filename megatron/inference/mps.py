@@ -4,8 +4,8 @@
 
 Each GPU runs one engine process (scheduling, prefix cache, decode forwards) and one
 prefill process. Both are ranks of their own `torch.distributed` jobs spanning every
-GPU: the engine job with one expert-parallel rank per GPU, the prefill job with any
-expert-parallel size that divides it. The prefill process loads the checkpoint; the
+GPU: the prefill job's expert-parallel size divides the engine job's, which divides
+the GPU count. The prefill process loads the checkpoint; the
 engine maps its weights and allocates the KV and recurrent-state memory the prefill
 process then maps.
 """
@@ -38,24 +38,35 @@ from megatron.inference.utils import (
 from megatron.training.global_vars import get_run_config, get_tokenizer
 
 GPU_RANK_ENV = "MPS_GPU_RANK"
+DECODE_EP_ENV = "MPS_DECODE_EP"
 
 
 def _check_parallelism(args: Namespace) -> None:
     if args.tensor_model_parallel_size != 1 or args.pipeline_model_parallel_size != 1:
-        raise ValueError("Co-resident MPS serving runs TP1 and PP1 with one expert rank per GPU")
+        raise ValueError("Co-resident MPS serving runs TP1 and PP1")
 
 
-def assign_prefill_rank(prefill_ep: int) -> None:
+def assign_prefill_rank(prefill_ep: int, decode_ep: int) -> None:
     """Place this prefill rank so its experts cover its GPU's decode experts.
 
-    Call before `torch.distributed` initializes. Decode rank r serves a contiguous
-    slice of the experts on GPU r; the prefill rank sharing GPU r must own a superset
-    of that slice so the engine can map its weights (see `prefill_device_order`).
+    Call before `torch.distributed` initializes. The engine's expert-parallel groups are
+    contiguous blocks of `decode_ep` GPUs, and its rank on GPU r serves a contiguous
+    slice of the experts. The prefill rank sharing GPU r must own a superset of that
+    slice so the engine can map its weights (see `prefill_device_order`); each block of
+    GPUs holds `decode_ep // prefill_ep` prefill replicas.
     """
     gpu_rank = int(os.environ["RANK"])
     world = int(os.environ["WORLD_SIZE"])
+    if decode_ep % prefill_ep or world % decode_ep:
+        raise ValueError(
+            f"Prefill expert parallelism ({prefill_ep}) must divide the engine's "
+            f"({decode_ep}), which must divide the GPU count ({world})"
+        )
+    block, slot = divmod(gpu_rank, decode_ep)
     os.environ[GPU_RANK_ENV] = str(gpu_rank)
-    os.environ["RANK"] = str(prefill_device_order(prefill_ep, world).index(gpu_rank))
+    os.environ[DECODE_EP_ENV] = str(decode_ep)
+    order = prefill_device_order(prefill_ep, decode_ep)
+    os.environ["RANK"] = str(block * decode_ep + order.index(slot))
 
 
 class _MetaFactories(TorchDispatchMode):
@@ -71,9 +82,10 @@ class _MetaFactories(TorchDispatchMode):
 def build_engine_model(args: Namespace, store_path: str):
     """Build the engine's model over the weights its prefill process loaded."""
     _check_parallelism(args)
-    if args.expert_model_parallel_size != dist.get_world_size():
-        raise ValueError("The engine runs one expert-parallel rank per GPU")
     gpu_rank = dist.get_rank()
+    decode_ep = args.expert_model_parallel_size
+    if parallel_state.get_expert_model_parallel_rank() != gpu_rank % decode_ep:
+        raise ValueError("The engine's expert-parallel groups must be contiguous GPU blocks")
     weights = pickle.loads(pair_store(store_path, gpu_rank).get("weights"))
     verify_mps_client("engine")
     groups = ProcessGroupCollection.use_mpu_process_groups()
@@ -104,11 +116,11 @@ def run_prefill_worker(args: Namespace, store_path: str) -> None:
     """Load the checkpoint, share it with this GPU's engine and serve its prefill waves."""
     _check_parallelism(args)
     gpu_rank = int(os.environ[GPU_RANK_ENV])
-    gpu_count = dist.get_world_size()
+    decode_ep = int(os.environ[DECODE_EP_ENV])
     model = unwrap_model(get_model_for_inference()).eval()
     verify_mps_client("prefill")
     store = pair_store(store_path, gpu_rank)
-    weights, _, _ = export_decode_weights(model, gpu_rank, gpu_count)
+    weights, _, _ = export_decode_weights(model, gpu_rank % decode_ep, decode_ep)
     torch.cuda.synchronize()
     # Packing the expert stacks freed the per-expert checkpoint storage. A single
     # process would reuse that cached memory for its KV buffer; here the KV buffer is

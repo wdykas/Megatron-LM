@@ -51,8 +51,8 @@ def policy_parser():
         type=int,
         default=None,
         metavar="N",
-        help="Expert-parallel size of each prefill replica (default: one rank per GPU). "
-        "Must divide the GPU count; the engine always runs one expert rank per GPU.",
+        help="Expert-parallel size of each prefill replica (default: the engine's). "
+        "Must divide the engine's expert-parallel size.",
     )
     return parser
 
@@ -80,6 +80,11 @@ def main(argv):
             os.environ.pop(key, None)
     else:
         if role == "prefill" and settings.prefill_expert_model_parallel_size:
+            # The engine's size stays in the model arguments; the prefill job overrides it.
+            engine = argparse.ArgumentParser(add_help=False)
+            engine.add_argument("--expert-model-parallel-size", type=int, default=1)
+            decode_ep = engine.parse_known_args(forwarded)[0].expert_model_parallel_size
+            os.environ["MPS_DECODE_EP"] = str(decode_ep)
             forwarded += [
                 "--expert-model-parallel-size",
                 str(settings.prefill_expert_model_parallel_size),

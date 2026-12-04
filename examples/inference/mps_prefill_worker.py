@@ -29,7 +29,8 @@ def main():
     parser.add_argument("--expert-model-parallel-size", type=int, default=1)
     # The last occurrence wins, matching the full argument parser.
     prefill_ep = parser.parse_known_args()[0].expert_model_parallel_size
-    assign_prefill_rank(prefill_ep)
+    decode_ep = int(os.environ.get("MPS_DECODE_EP", prefill_ep))
+    assign_prefill_rank(prefill_ep, decode_ep)
     args = parse_and_validate_args(
         extra_args_provider=add_serve_args,
         args_defaults={"no_load_rng": True, "no_load_optim": True},

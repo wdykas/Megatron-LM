@@ -5,7 +5,7 @@ import math
 import operator
 import warnings
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch  # type: ignore
@@ -297,6 +297,8 @@ class PlannedPrefill:
         mamba_idx (Optional[int]): Live recurrent-state slot chosen by the planner.
         restore_slot (Optional[int]): Mamba prefix-cache slot to restore into `mamba_idx`;
             None zeroes the slot. Only meaningful when `mamba_idx` is set.
+        chunk_length (int): Prompt tokens in this chunk.
+        prior_block_ids (list): Blocks of the request's earlier chunks, in block-table order.
     """
 
     match: PrefixMatch
@@ -305,6 +307,8 @@ class PlannedPrefill:
     hashes_registered: bool = False
     mamba_idx: Optional[int] = None
     restore_slot: Optional[int] = None
+    chunk_length: int = 0
+    prior_block_ids: list = field(default_factory=list)
 
 
 @dataclass
@@ -4157,24 +4161,48 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             # exclusion above so no registered descendant can outlive an unowned ancestor.
             _register_range(already_allocated_blocks + num_matched_blocks, num_complete_blocks)
 
-    def plan_prefill(self, req: DynamicInferenceRequest) -> PlannedPrefill:
-        """Choose pages and a recurrent-state slot for a whole prompt without placing it.
+    def plan_prefill(
+        self,
+        req: DynamicInferenceRequest,
+        prefill_chunk_length: Optional[int] = None,
+        *,
+        prior_block_ids: Sequence[int] = (),
+        mamba_idx: Optional[int] = None,
+    ) -> PlannedPrefill:
+        """Choose pages and a recurrent-state slot for a prompt chunk without placing it.
 
         Runs the same prefix matching, pinning and allocation as `add_request`. Another
         context that maps this context's KV and recurrent-state memory places the plan
-        with `add_request(req, plan=plan)`. The prompt's blocks join the prefix cache only
+        with `add_request(req, plan=plan)`. The chunk's blocks join the prefix cache only
         when `register_prefill_plan` is called after that prefill has written them.
         Release a plan that is never placed with `release_prefill_plan`.
+
+        Args:
+            req: The request; `finished_chunk_token_count` marks where this chunk starts.
+            prefill_chunk_length: Prompt tokens in this chunk (default: the rest).
+            prior_block_ids: Blocks the request's earlier chunks were planned with.
+            mamba_idx: Recurrent-state slot of the request's first chunk.
         """
         if not self.is_tensor_state_allocated:
             raise TensorStateDeallocatedError(req.request_id)
-        plan = self._acquire_prefill_blocks(req, req.remaining_prompt_length)
+        if prefill_chunk_length is None:
+            prefill_chunk_length = req.remaining_prompt_length
+        first_chunk = req.finished_chunk_token_count == 0
+        plan = self._acquire_prefill_blocks(req, prefill_chunk_length)
+        plan.chunk_length = prefill_chunk_length
+        plan.prior_block_ids = list(prior_block_ids)
         match = plan.match
         if plan.new_block_ids is not None:
             plan.new_block_ids = plan.new_block_ids.clone()
         # The placing context must not register blocks in its own (unused) cache.
         plan.hashes_registered = True
-        if self.is_hybrid_model:
+        # Carry the request's run of matched blocks to its next chunk, as add_request does.
+        num_matched = len(match.matched_block_ids)
+        if num_matched and req.num_matched_prefix_blocks >= match.already_allocated_blocks:
+            req.num_matched_prefix_blocks = match.already_allocated_blocks + num_matched
+        if self.is_hybrid_model and not first_chunk:
+            plan.mamba_idx = mamba_idx
+        elif self.is_hybrid_model:
             plan.mamba_idx = self.mamba_metadata.allocate_slot()
             if plan.mamba_idx is None:
                 self.release_prefill_plan(plan)
@@ -4187,20 +4215,20 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         return plan
 
     def register_prefill_plan(self, req: DynamicInferenceRequest, plan: PlannedPrefill) -> None:
-        """Add a placed prompt's complete blocks to the prefix cache once they hold its KV."""
+        """Add a placed chunk's complete blocks to the prefix cache once they hold its KV.
+
+        Call before advancing `req` past the chunk.
+        """
         if not (self.enable_prefix_caching and req.precomputed_block_hashes):
             return
         row_block_ids = torch.tensor(
-            plan.match.matched_block_ids
+            plan.prior_block_ids
+            + plan.match.matched_block_ids
             + (plan.new_block_ids.tolist() if plan.new_block_ids is not None else []),
             dtype=self.request_to_kv_block_ids.dtype,
         )
         self._register_prompt_block_hashes(
-            req,
-            req.remaining_prompt_length,
-            plan.match,
-            row_block_ids,
-            plan.mtp_replaced_declined_block,
+            req, plan.chunk_length, plan.match, row_block_ids, plan.mtp_replaced_declined_block
         )
 
     def release_prefill_plan(self, plan: PlannedPrefill) -> None:
@@ -4212,7 +4240,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             self.kv_block_allocator.release_memory_blocks(
                 torch.tensor(blocks, dtype=torch.int32, device="cpu")
             )
-        if plan.mamba_idx is not None:
+        if plan.mamba_idx is not None and not plan.prior_block_ids:
             self.mamba_metadata.free_slot(plan.mamba_idx)
             plan.mamba_idx = None
 
@@ -4287,6 +4315,13 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         if current_id >= self.max_requests:
             raise RequestOverflowError(req.request_id)
+
+        if plan.prior_block_ids:
+            # A planned continuation chunk: rebuild the row its earlier chunks filled.
+            prior = torch.tensor(plan.prior_block_ids, dtype=self.request_to_kv_block_ids.dtype)
+            self.request_to_kv_block_ids[current_id, : prior.numel()] = prior
+            if self.is_hybrid_model:
+                self.mamba_metadata.request_to_mamba_state_idx[current_id] = plan.mamba_idx
 
         if self.active_token_count + effective_prefill_chunk_length > self.max_tokens:
             raise TokenOverflowError(req.request_id)

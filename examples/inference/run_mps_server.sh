@@ -6,13 +6,13 @@
 # the weights and of the KV and recurrent-state memory through CUDA MPS.
 #
 #   bash examples/inference/run_mps_server.sh MODEL_ARGS... \
-#       --expert-model-parallel-size GPUS --inference-dynamic-batching-prefix-caching \
+#       --expert-model-parallel-size EP --inference-dynamic-batching-prefix-caching \
 #       [--prefill-expert-model-parallel-size N] [--prefill-priority normal] [--port 5000]
 #
 # Run once per node. For several nodes set NNODES, NODE_RANK, MASTER_ADDR and
 # MASTER_PORT; the prefill and engine jobs rendezvous on MASTER_PORT and MASTER_PORT+1.
-# Every engine rank serves decode with one expert rank per GPU (expert-model-parallel
-# size = total GPUs); prefill replicas may use a smaller expert-parallel size.
+# The engine's expert-parallel size divides the total GPU count (several replicas when
+# smaller); prefill replicas may use a smaller expert-parallel size that divides it.
 set -euo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)

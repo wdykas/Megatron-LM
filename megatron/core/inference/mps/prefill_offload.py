@@ -62,12 +62,12 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
             raise ValueError("prefill_offload does not support speculative decoding")
         if not context.enable_prefix_caching:
             raise ValueError("prefill_offload requires prefix caching")
-        if config.enable_chunked_prefill:
-            raise ValueError("prefill_offload prefills whole prompts; disable chunked prefill")
         super().__init__(controller, context)
         self._offloaded = deque()  # request ids waiting for a prefill wave
         self._wave = None  # [(request_id, plan)] the prefill process is computing
-        self._prefilled = deque()  # (request_id, plan, first_token) ready for decode
+        self._prefilled = deque()  # (request_id, blocks, mamba_idx, first_token) for decode
+        # Requests between prompt chunks: request_id -> (blocks so far, recurrent-state slot).
+        self._chunked = {}
 
         # Hand the prefill process this engine's KV and recurrent-state memory, then map
         # the buffers its forward extracts prefix-cache states into.
@@ -101,8 +101,8 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
 
     @property
     def max_prompt_tokens(self) -> int:
-        """Prompts are computed by the prefill process, within its step budget."""
-        return self._wave_tokens
+        """Longer prompts than one prefill step holds run as consecutive chunks."""
+        return self.context.max_sequence_length
 
     @property
     def has_admittable_kv_import(self) -> bool:
@@ -125,7 +125,7 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
         """Admit prefilled prompts into the decode batch."""
         context = self.context
         while self._prefilled and can_admit_prefilled_decode(context, 1):
-            request_id, plan, token = self._prefilled[0]
+            request_id, blocks, mamba_idx, token = self._prefilled[0]
             request = self.get_request(request_id)
             count = additional_decode_blocks(
                 len(request.prompt_tokens), 1, context.block_size_tokens
@@ -138,7 +138,7 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
                 continuation = blocks.tolist()
                 context._initialize_mha_value_pages(continuation)
             self._prefilled.popleft()
-            self._admit(request, plan, token, continuation)
+            self._admit(request, blocks, mamba_idx, token, continuation)
 
     # ------------------------------------------------------------------
     # Prefill waves
@@ -152,45 +152,58 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
         )
         tokens = 0
         wave = []
+        messages = []
         while self._offloaded and len(wave) < rows:
             request = self.get_request(self._offloaded[0])
-            if request.sampling_params.num_tokens_to_generate <= len(request.generated_tokens):
-                # Aborted before its prefill started.
+            if request.generated_tokens:
+                raise NotImplementedError("prefill_offload does not recompute evicted decodes")
+            if request.sampling_params.num_tokens_to_generate == 0:
+                # Aborted before its prefill finished.
                 self._offloaded.popleft()
+                self._release_chunked(request.request_id)
                 self._complete_without_forward(request)
                 continue
-            if request.finished_chunk_token_count or request.generated_tokens:
-                raise NotImplementedError(
-                    "prefill_offload recomputes whole prompts only; evicted decodes are unsupported"
-                )
-            if tokens + request.remaining_prompt_length > self._wave_tokens and wave:
+            # Prompts longer than the prefill budget run as consecutive chunks, one per wave.
+            budget = self._wave_tokens - tokens
+            chunk = min(request.remaining_prompt_length, budget)
+            if (
+                chunk < request.remaining_prompt_length
+                and wave
+                and chunk < context.block_size_tokens
+            ):
                 break
+            prior, mamba_idx = self._chunked.get(request.request_id, ([], None))
+            start = request.finished_chunk_token_count
+            matched_prefix_blocks = request.num_matched_prefix_blocks
             try:
-                plan = context.plan_prefill(request)
+                plan = context.plan_prefill(
+                    request, chunk, prior_block_ids=prior, mamba_idx=mamba_idx
+                )
             except ContextOverflowError:
                 break
             self._offloaded.popleft()
             wave.append((request.request_id, plan))
+            # Plain lists only: tensors would be pickled through shared memory.
+            blocks = plan.new_block_ids.tolist() if plan.new_block_ids is not None else None
+            messages.append(
+                (
+                    request.request_id,
+                    request.prompt_tokens.tolist(),
+                    request.sampling_params,
+                    request.precomputed_block_hashes,
+                    start,
+                    matched_prefix_blocks,
+                    replace(plan, new_block_ids=blocks),
+                )
+            )
             tokens += plan.match.effective_prefill_chunk_length
+            if tokens >= self._wave_tokens:
+                break
         if not wave:
             return
         # The prefill process waits for this engine's page initialization and
         # prefix-cache commits before writing the same memory.
         self._ready.record()
-        messages = []
-        for request_id, plan in wave:
-            request = self.get_request(request_id)
-            # Plain lists only: tensors would be pickled through shared memory.
-            blocks = plan.new_block_ids.tolist() if plan.new_block_ids is not None else None
-            messages.append(
-                (
-                    request_id,
-                    request.prompt_tokens.tolist(),
-                    request.sampling_params,
-                    request.precomputed_block_hashes,
-                    replace(plan, new_block_ids=blocks),
-                )
-            )
         self._conn.send(messages)
         self._wave = wave
 
@@ -199,10 +212,24 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
             return
         first_tokens, commit = self._conn.recv()
         context = self.context
+        unfinished = []
         for (request_id, plan), token in zip(self._wave, first_tokens, strict=True):
+            request = self.get_request(request_id)
             # The prefill process has written these blocks; let later prompts reuse them.
-            context.register_prefill_plan(self.get_request(request_id), plan)
-            self._prefilled.append((request_id, plan, token))
+            context.register_prefill_plan(request, plan)
+            blocks = list(plan.prior_block_ids) + list(plan.match.matched_block_ids)
+            if plan.new_block_ids is not None:
+                blocks += plan.new_block_ids.tolist()
+            request.finished_chunk_token_count += plan.chunk_length
+            request.remaining_prompt_tokens = request.remaining_prompt_tokens[plan.chunk_length :]
+            if request.remaining_prompt_length:
+                self._chunked[request_id] = (blocks, plan.mamba_idx)
+                unfinished.append(request_id)
+            else:
+                self._chunked.pop(request_id, None)
+                self._prefilled.append((request_id, blocks, plan.mamba_idx, token))
+        # A chunked prompt continues in the next wave.
+        self._offloaded.extendleft(reversed(unfinished))
         if context.mamba_slot_allocator is not None:
             context.mamba_slot_allocator.commit_states(
                 *commit, self._scratch["intermediate_ssm"], self._scratch["intermediate_conv"]
@@ -213,11 +240,18 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
     # Decode admission
     # ------------------------------------------------------------------
 
-    def _admit(self, request, plan, token, continuation) -> None:
+    def _release_chunked(self, request_id) -> None:
+        """Return the pages and slot of a request dropped between prompt chunks."""
+        blocks, mamba_idx = self._chunked.pop(request_id, ([], None))
+        if blocks:
+            self.context.kv_block_allocator.release_memory_blocks(
+                torch.tensor(blocks, dtype=torch.int32, device="cpu")
+            )
+        if mamba_idx is not None:
+            self.context.mamba_metadata.free_slot(mamba_idx)
+
+    def _admit(self, request, prompt_blocks, mamba_idx, token, continuation) -> None:
         """Record a prompt's first token and add it to the decode batch."""
-        prompt_blocks = list(plan.match.matched_block_ids)
-        if plan.new_block_ids is not None:
-            prompt_blocks += plan.new_block_ids.tolist()
         if request.sampling_params.num_tokens_to_generate > 0:
             request.generated_tokens.append(token)
             if self.track_generated_token_events:
@@ -240,17 +274,12 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
             self.context.kv_block_allocator.release_memory_blocks(
                 torch.tensor(blocks, dtype=torch.int32, device="cpu")
             )
-            if plan.mamba_idx is not None:
-                self.context.mamba_metadata.free_slot(plan.mamba_idx)
+            if mamba_idx is not None:
+                self.context.mamba_metadata.free_slot(mamba_idx)
             self._complete_without_forward(request)
             return
         admit_prefilled_decode(
-            self.context,
-            request,
-            prompt_blocks,
-            continuation,
-            [token],
-            ssm_state_idx=plan.mamba_idx,
+            self.context, request, prompt_blocks, continuation, [token], ssm_state_idx=mamba_idx
         )
         if self.use_coordinator and self.is_mp_coordinator:
             self._try_send_streaming_partials()

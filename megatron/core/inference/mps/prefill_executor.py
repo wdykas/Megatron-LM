@@ -128,7 +128,7 @@ class PrefillExecutor:
         self._reset_rows()
         # The engine initialized new pages and committed earlier prefix-cache states.
         self._ready.wait()
-        for request_id, tokens, sampling_params, hashes, plan in wave:
+        for request_id, tokens, sampling_params, hashes, start, matched, plan in wave:
             if plan.new_block_ids is not None:
                 plan.new_block_ids = torch.tensor(plan.new_block_ids, dtype=torch.int32)
             request = DynamicInferenceRequest(
@@ -139,7 +139,11 @@ class PrefillExecutor:
                 enable_prefix_caching=context.enable_prefix_caching,
                 precomputed_block_hashes=hashes,
             )
-            context.add_request(request, plan=plan)
+            # Resume where the request's earlier chunks stopped.
+            request.finished_chunk_token_count = start
+            request.remaining_prompt_tokens = request.prompt_tokens[start:]
+            request.num_matched_prefix_blocks = matched
+            context.add_request(request, plan.chunk_length, plan=plan)
         inputs, positions, _ = controller._dynamic_step_context_init()
         controller._dynamic_step_forward_logits(inputs, positions)
         commit = self._collect_cache_states()

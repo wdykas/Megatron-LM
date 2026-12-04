@@ -882,9 +882,9 @@ plans pages, prefix-cache hits and recurrent-state slots, and the prefill
 process computes those prompts in place while the server keeps decoding.
 Finished prompts join the decode batch without copying any state.
 
-The server keeps one expert-parallel rank per GPU. Prefill can use a smaller
-expert-parallel size, as replicas whose ranks own a superset of the experts the
-decode rank on the same GPU serves:
+Decode uses the server's `--expert-model-parallel-size`, which divides the GPU
+count. Prefill can use a smaller expert-parallel size, as replicas whose ranks
+own a superset of the experts the decode rank on the same GPU serves:
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0,1,2,3

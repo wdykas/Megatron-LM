@@ -130,3 +130,38 @@ class TestPrefillPlan(PrefixCachingTestBase):
         ctx.release_prefill_plan(plan)
         assert ctx.kv_block_allocator.pool_avail == pool
         assert ctx.mamba_metadata.mamba_state_free_slot_count == slots
+
+    def test_chunked_prompt_plans_and_places_each_chunk(self):
+        planner = self._hybrid_ctx()
+        bs = planner.block_size_tokens
+        prompt = self._prompt(bs * 3 + 10)
+        request = self._req(planner, prompt.clone())
+        first = planner.plan_prefill(request, bs * 2)
+        assert first.chunk_length == bs * 2 and first.mamba_idx is not None
+        planner.register_prefill_plan(request, first)
+        request.finished_chunk_token_count += bs * 2
+        request.remaining_prompt_tokens = request.remaining_prompt_tokens[bs * 2 :]
+
+        prior = first.new_block_ids.tolist()
+        second = planner.plan_prefill(request, prior_block_ids=prior, mamba_idx=first.mamba_idx)
+        assert second.mamba_idx == first.mamba_idx and second.restore_slot is None
+        assert second.match.already_allocated_blocks == 2
+
+        placer = self._hybrid_ctx()
+        placed = self._req(placer, prompt.clone())
+        placed.finished_chunk_token_count = bs * 2
+        placed.remaining_prompt_tokens = placed.prompt_tokens[bs * 2 :]
+        placer.add_request(placed, second.chunk_length, plan=second)
+        blocks = prior + second.new_block_ids.tolist()
+        assert placer.request_to_kv_block_ids[0, : len(blocks)].tolist() == blocks
+        assert int(placer.request_kv_length_offsets[0]) == bs * 2
+        assert placer.active_token_count == bs + 10
+        assert placer.token_to_pos_ids[: placer.active_token_count].tolist() == list(
+            range(bs * 2, bs * 3 + 10)
+        )
+        assert int(placer.mamba_metadata.request_to_mamba_state_idx[0]) == first.mamba_idx
+
+        # Both chunks' complete blocks are reusable once registered.
+        planner.register_prefill_plan(request, second)
+        again = planner.plan_prefill(self._req(planner, prompt.clone(), 2))
+        assert again.match.matched_block_ids == blocks[:3]
