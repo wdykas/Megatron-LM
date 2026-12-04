@@ -13,7 +13,6 @@ whenever a peer prefills.
 """
 
 import pickle
-import time
 from multiprocessing.connection import Listener
 
 import torch
@@ -88,24 +87,31 @@ class PrefillExecutor:
         return {name: rebuild_ipc(desc) for name, desc in info["arenas"].items()}
 
     def run(self) -> None:
-        """Serve waves until the engine disconnects."""
+        """Serve prefill rounds until the engine disconnects.
+
+        Each round, this process asks its engine for work and receives every prompt that
+        accumulated since the previous round, possibly none. The ranks sharing experts run
+        one joint forward if any of them has prompts; ranks without prompts join with a
+        dummy forward. Prompts arriving during a forward wait for the next round, so
+        rounds batch whatever load arrives while the previous one computes.
+        """
         flag = torch.zeros(1, dtype=torch.int32)
         try:
+            self._conn.send(None)
             while True:
-                wave = self._conn.recv() if self._conn.poll() else None
+                wave = self._conn.recv()
                 if self.ep_group is not None:
-                    flag.fill_(wave is not None)
+                    flag.fill_(bool(wave))
                     dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=self.ep_group)
                     any_wave = bool(flag.item())
                 else:
-                    any_wave = wave is not None
-                if not any_wave:
-                    time.sleep(0.0002)
-                    continue
-                if wave is None:
-                    self._reset_rows(self.controller.dummy_forward)
-                else:
+                    any_wave = bool(wave)
+                if wave:
                     self._conn.send(self._prefill(wave))
+                    continue
+                if any_wave:
+                    self._reset_rows(self.controller.dummy_forward)
+                self._conn.send(None)
         except EOFError:
             return
         finally:

@@ -65,6 +65,8 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
         super().__init__(controller, context)
         self._offloaded = deque()  # request ids waiting for a prefill wave
         self._wave = None  # [(request_id, plan)] the prefill process is computing
+        # The prefill process asks for work after every forward; answer at the next iteration.
+        self._executor_ready = False
         self._prefilled = deque()  # (request_id, blocks, mamba_idx, first_token) for decode
         # Requests between prompt chunks: request_id -> (blocks so far, recurrent-state slot).
         self._chunked = {}
@@ -110,15 +112,23 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
         return bool(self._prefilled)
 
     def schedule_requests(self) -> int:
-        """Receive requests, collect the finished wave and start the next one."""
+        """Receive requests, collect prefill results and answer the prefill process."""
         result = super().schedule_requests()
-        self._collect_wave()
         # Every new or evicted prompt goes to the prefill process, so the engine's own
         # admission path only ever sees prefilled requests.
         self._offloaded.extend(self.waiting_request_ids)
         self.waiting_request_ids.clear()
-        if self._wave is None:
-            self._start_wave()
+        while self._conn.poll():
+            reply = self._conn.recv()
+            if reply is not None:
+                self._collect_wave(reply)
+            self._executor_ready = True
+        if self._executor_ready:
+            # Each answer is one round of the prefill replica: every engine sends what
+            # accumulated since the last round, possibly nothing, and the prefill ranks run
+            # one joint forward if any of them has prompts.
+            self._conn.send(self._start_wave())
+            self._executor_ready = False
         return result
 
     def schedule_waiting_requests(self) -> None:
@@ -144,7 +154,7 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
     # Prefill waves
     # ------------------------------------------------------------------
 
-    def _start_wave(self) -> None:
+    def _start_wave(self) -> list:
         context = self.context
         rows = min(
             self._wave_requests,
@@ -204,18 +214,15 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
             tokens += plan.match.effective_prefill_chunk_length
             if tokens >= self._wave_tokens:
                 break
-        if not wave:
-            return
-        # The prefill process waits for this engine's page initialization and
-        # prefix-cache commits before writing the same memory.
-        self._ready.record()
-        self._conn.send(messages)
-        self._wave = wave
+        if wave:
+            # The prefill process waits for this engine's page initialization and
+            # prefix-cache commits before writing the same memory.
+            self._ready.record()
+            self._wave = wave
+        return messages
 
-    def _collect_wave(self) -> None:
-        if self._wave is None or not self._conn.poll():
-            return
-        first_tokens, commit = self._conn.recv()
+    def _collect_wave(self, reply) -> None:
+        first_tokens, commit = reply
         context = self.context
         unfinished = []
         for (request_id, plan), token in zip(self._wave, first_tokens, strict=True):
