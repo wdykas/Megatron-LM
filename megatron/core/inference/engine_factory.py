@@ -84,6 +84,8 @@ def build_dynamic_inference_engine(
         inference_config.max_tokens = inference_config.max_requests * (
             inference_config.num_speculative_tokens + 1
         )
+        # Prefill and mixed steps never run here, so capture decode graphs only.
+        inference_config.use_cuda_graphs_for_non_decode_steps = False
     if engine_cls is None:
         engine_cls = DisaggDynamicInferenceEngine if disaggregated else DynamicInferenceEngine
     elif disaggregated and not issubclass(engine_cls, DisaggDynamicInferenceEngine):
