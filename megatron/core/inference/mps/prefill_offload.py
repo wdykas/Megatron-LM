@@ -66,7 +66,8 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
         self._offloaded = deque()  # request ids waiting for a prefill wave
         self._wave = None  # [(request_id, plan)] the prefill process is computing
         self._round_done = False
-        self._prefilled = deque()  # (request_id, blocks, mamba_idx, first_token) for decode
+        # (request_id, blocks, mamba_idx, first_token, first-token scores) ready for decode.
+        self._prefilled = deque()
         # Requests between prompt chunks: request_id -> (blocks so far, recurrent-state slot).
         self._chunked = {}
 
@@ -105,6 +106,15 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
         """Longer prompts than one prefill step holds run as consecutive chunks."""
         return self.context.max_sequence_length
 
+    def _unsupported_request_error(self, request):
+        """Prompt log-probs are not produced by the prefill process."""
+        params = request.sampling_params
+        if (params.return_log_probs or params.top_n_logprobs > 0) and not (
+            params.skip_prompt_log_probs
+        ):
+            return ValueError("prefill_offload serves generated-token log-probs only")
+        return None
+
     @property
     def has_admittable_kv_import(self) -> bool:
         """Whether a prefilled prompt is waiting at the decode admission point."""
@@ -142,7 +152,7 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
         """Admit prefilled prompts into the decode batch."""
         context = self.context
         while self._prefilled and can_admit_prefilled_decode(context, 1):
-            request_id, prompt_blocks, mamba_idx, token = self._prefilled[0]
+            request_id, prompt_blocks, mamba_idx, token, score = self._prefilled[0]
             request = self.get_request(request_id)
             count = additional_decode_blocks(
                 len(request.prompt_tokens), 1, context.block_size_tokens
@@ -155,7 +165,7 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
                 continuation = allocated.tolist()
                 context._initialize_mha_value_pages(continuation)
             self._prefilled.popleft()
-            self._admit(request, prompt_blocks, mamba_idx, token, continuation)
+            self._admit(request, prompt_blocks, mamba_idx, token, score, continuation)
 
     # ------------------------------------------------------------------
     # Prefill waves
@@ -250,10 +260,13 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
         return chunk
 
     def _collect_wave(self, reply) -> None:
-        first_tokens, commit = reply
+        first_tokens, commit, scores = reply
         context = self.context
         unfinished = []
-        for (request_id, plan), token in zip(self._wave, first_tokens, strict=True):
+        scores = scores or [None] * len(first_tokens)
+        for (request_id, plan), token, score in zip(
+            self._wave, first_tokens, scores, strict=True
+        ):
             request = self.get_request(request_id)
             # The prefill process has written these blocks; let later prompts reuse them.
             context.register_prefill_plan(request, plan)
@@ -267,7 +280,7 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
                 unfinished.append(request_id)
             else:
                 self._chunked.pop(request_id, None)
-                self._prefilled.append((request_id, blocks, plan.mamba_idx, token))
+                self._prefilled.append((request_id, blocks, plan.mamba_idx, token, score))
         # A chunked prompt continues in the next wave.
         self._offloaded.extendleft(reversed(unfinished))
         if context.mamba_slot_allocator is not None:
@@ -290,10 +303,11 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
         if mamba_idx is not None:
             self.context.mamba_metadata.free_slot(mamba_idx)
 
-    def _admit(self, request, prompt_blocks, mamba_idx, token, continuation) -> None:
+    def _admit(self, request, prompt_blocks, mamba_idx, token, score, continuation) -> None:
         """Record a prompt's first token and add it to the decode batch."""
         if request.sampling_params.num_tokens_to_generate > 0:
             request.generated_tokens.append(token)
+            self._record_first_token_scores(request, score)
             if self.track_generated_token_events:
                 event = request.add_event_generated_token(token)
             else:
@@ -323,6 +337,19 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
         )
         if self.use_coordinator and self.is_mp_coordinator:
             self._try_send_streaming_partials()
+
+    def _record_first_token_scores(self, request, score) -> None:
+        """Record the first token's log-probs as a native prefill step would."""
+        if score is None:
+            return
+        log_prob, top_n = score
+        if request.sampling_params.return_log_probs:
+            request.generated_log_probs = [log_prob]
+        if top_n is not None and request.sampling_params.top_n_logprobs > 0:
+            detokenize = self.controller.tokenizer.detokenize
+            request.generated_top_n_logprobs = [
+                {detokenize([token_id]): value for value, token_id in zip(*top_n)}
+            ]
 
     def _complete_without_forward(self, request) -> None:
         entry = self.requests.pop(request.request_id)

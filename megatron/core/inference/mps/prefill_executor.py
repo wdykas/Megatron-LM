@@ -155,7 +155,33 @@ class PrefillExecutor:
         commit = self._collect_cache_states()
         controller._dynamic_step_sample_logits()
         first_tokens = controller._sampled_tokens_cuda[: len(wave)].tolist()
-        return first_tokens, commit
+        return first_tokens, commit, self._first_token_scores(len(wave))
+
+    def _first_token_scores(self, count):
+        """Log-prob and top-n log-probs of each request's sampled token, where requested.
+
+        Returns None when no request asked for them; otherwise one `(log_prob, top_n)`
+        entry per request, with `top_n` as `(log_probs, token_ids)` lists or None. For a
+        prompt chunk that is not the last, the entry is ignored by the engine.
+        """
+        controller = self.controller
+        return_log_probs, return_top_n = controller._dynamic_step_log_probs_bookkeeping()
+        if not (return_log_probs or return_top_n):
+            return None
+        log_probs, log_probs_tensor = controller._dynamic_step_calculate_log_probs()
+        top_n = (
+            controller._dynamic_step_calculate_top_n_logprobs(log_probs_tensor)
+            if return_top_n
+            else None
+        ) or {}
+        scores = []
+        for row in range(count):
+            row_top = top_n.get(row)
+            if row_top:
+                values, indices = row_top[-1]
+                row_top = (values.tolist(), indices.tolist())
+            scores.append((log_probs[row][-1], row_top or None))
+        return scores
 
     def _collect_cache_states(self):
         """Describe the prefix-cache states this forward extracted for the engine to commit."""

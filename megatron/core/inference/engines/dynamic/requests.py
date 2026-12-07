@@ -401,6 +401,11 @@ class RequestIntakeMixin:
             request.status = Status.FAILED
             request.add_event_error_nontransient(TokenOverflowError(request_id))
 
+        unsupported = self._unsupported_request_error(request)
+        if unsupported is not None:
+            request.status = Status.FAILED
+            request.add_event_error_nontransient(unsupported)
+
         # Check that the shared KV pool has enough blocks for this request's stored tokens:
         # the prompt, all generated tokens but the last, and the final decode step's drafts.
         max_stored_tokens = len(request.prompt_tokens)
@@ -656,6 +661,10 @@ class RequestIntakeMixin:
         if computed_tokens <= 0:
             return 0
         return computed_tokens
+
+    def _unsupported_request_error(self, request) -> Optional[Exception]:
+        """An error for a request this engine cannot serve, or None."""
+        return None
 
     @property
     def max_prompt_tokens(self) -> int:
