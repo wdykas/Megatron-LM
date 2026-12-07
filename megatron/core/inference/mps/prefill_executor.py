@@ -12,9 +12,6 @@ the way native engine ranks do: an executor without a wave runs a dummy forward
 whenever a peer prefills.
 """
 
-import pickle
-from multiprocessing.connection import Listener
-
 import torch
 import torch.distributed as dist
 
@@ -23,8 +20,7 @@ from megatron.core.inference.contexts.attention_context.mamba_metadata import (
 )
 from megatron.core.inference.engines.dynamic.engine import DynamicInferenceEngine
 from megatron.core.inference.inference_request import DynamicInferenceRequest
-from megatron.core.inference.mps.ipc import ipc
-from megatron.core.inference.mps.prefill_offload import pair_socket, pair_store
+from megatron.core.inference.mps.ipc import ipc, rebuild_ipc
 
 
 class PrefillExecutorEngine(DynamicInferenceEngine):
@@ -37,22 +33,31 @@ class PrefillExecutorEngine(DynamicInferenceEngine):
     requires_recurrent_state_dummy_slot = True
 
 
+def receive_engine_memory(channel) -> tuple[dict, object]:
+    """Receive the paired engine's memory: its KV and recurrent-state buffers mapped
+    for `shared_cache`, and the IPC handle of the event that orders its writes."""
+    info = channel.recv()
+    return {name: rebuild_ipc(desc) for name, desc in info["arenas"].items()}, info["ready"]
+
+
 class PrefillExecutor:
-    """Serve prefill waves for the engine on this GPU.
+    """Serve prefill waves for the engine rank on this GPU.
 
     Args:
-        engine: An engine built over the paired engine's memory (see `attach`); only
-            its controller and context are used.
-        store_path (str): Rendezvous store path shared with the paired engine.
-        gpu_rank (int): Global rank of this GPU in the paired engine's world.
+        engine: An engine built over the paired engine's memory (see
+            `receive_engine_memory`); only its controller and context are used.
+        channel: `PairChannel` to the engine rank on this GPU.
+        ready_handle: IPC handle of the engine's ready event.
         lockstep_group: Gloo group of the prefill ranks whose forwards run collectives with
             this executor's (expert- and tensor-parallel peers), or None when it runs alone.
     """
 
-    def __init__(self, engine, store_path: str, gpu_rank: int, lockstep_group=None):
+    def __init__(self, engine, channel, ready_handle, lockstep_group=None):
         self.controller = engine.controller
         self.context = engine.context
         self.lockstep_group = lockstep_group
+        self._channel = channel
+        self._ready = torch.cuda.Event.from_ipc_handle(torch.cuda.current_device(), ready_handle)
         metadata = self.context.mamba_metadata
         scratch = {}
         if isinstance(metadata, PrefixCachedMambaMetadata):
@@ -60,63 +65,47 @@ class PrefillExecutor:
                 intermediate_ssm=ipc(metadata.intermediate_ssm_out),
                 intermediate_conv=ipc(metadata.intermediate_conv_out),
             )
-        self._listener = Listener(pair_socket(store_path, gpu_rank), family="AF_UNIX")
-        store = pair_store(store_path, gpu_rank)
-        engine_info = pickle.loads(store.get("engine"))
-        self._ready = torch.cuda.Event.from_ipc_handle(
-            torch.cuda.current_device(), engine_info["ready"]
+        channel.send(
+            dict(
+                scratch=scratch,
+                max_tokens=self.context.max_tokens,
+                max_requests=self.context.max_requests,
+            )
         )
-        store.set(
-            "prefill",
-            pickle.dumps(
-                dict(
-                    scratch=scratch,
-                    max_tokens=self.context.max_tokens,
-                    max_requests=self.context.max_requests,
-                )
-            ),
-        )
-        self._conn = self._listener.accept()
-
-    @staticmethod
-    def engine_memory(store_path: str, gpu_rank: int) -> dict:
-        """Map the paired engine's KV and recurrent-state buffers for `shared_cache`."""
-        from megatron.core.inference.mps.ipc import rebuild_ipc
-
-        info = pickle.loads(pair_store(store_path, gpu_rank).get("engine"))
-        return {name: rebuild_ipc(desc) for name, desc in info["arenas"].items()}
 
     def run(self) -> None:
-        """Serve prefill rounds until the engine disconnects.
+        """Serve prefill rounds until the engine and every lockstep peer's engine stop.
 
         Each round, this process asks its engine for work and receives every prompt that
         accumulated since the previous round, possibly none. The ranks sharing experts run
         one joint forward if any of them has prompts; ranks without prompts join with a
         dummy forward. Prompts arriving during a forward wait for the next round, so
-        rounds batch whatever load arrives while the previous one computes.
+        rounds batch whatever load arrives while the previous one computes. A stopped
+        engine sends None; its prefill rank keeps joining rounds without prompts until
+        every peer's engine has stopped too.
         """
-        flag = torch.zeros(1, dtype=torch.int32)
-        try:
-            self._conn.send(None)
-            while True:
-                wave = self._conn.recv()
-                if self.lockstep_group is not None:
-                    flag.fill_(bool(wave))
-                    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=self.lockstep_group)
-                    any_wave = bool(flag.item())
-                else:
-                    any_wave = bool(wave)
-                if wave:
-                    self._conn.send(self._prefill(wave))
-                    continue
-                if any_wave:
-                    self._reset_rows(self.controller.dummy_forward)
-                self._conn.send(None)
-        except EOFError:
-            return
-        finally:
-            self._conn.close()
-            self._listener.close()
+        flags = torch.zeros(2, dtype=torch.int32)
+        stopped = False
+        self._channel.send(None)
+        while True:
+            wave = [] if stopped else self._channel.recv()
+            if wave is None:
+                stopped, wave = True, []
+            if self.lockstep_group is not None:
+                flags[0], flags[1] = bool(wave), not stopped
+                dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=self.lockstep_group)
+                any_wave, any_running = bool(flags[0]), bool(flags[1])
+            else:
+                any_wave, any_running = bool(wave), not stopped
+            if not any_running:
+                return
+            reply = None
+            if wave:
+                reply = self._prefill(wave)
+            elif any_wave:
+                self._reset_rows(self.controller.dummy_forward)
+            if not stopped:
+                self._channel.send(reply)
 
     def _reset_rows(self, step=None) -> None:
         """Clear rows without touching slots: the engine owns every live recurrent state."""

@@ -356,6 +356,13 @@ class DynamicInferenceEngine(
         """Hook overridden by the KV-handoff engine composition."""
         return []
 
+    def _engine_world_group(self):
+        """The group of every engine rank serving together; None for the whole world.
+
+        Hook overridden by engines whose world also holds ranks that are not engines.
+        """
+        return None
+
     def _prefill_round_done(self) -> bool:
         """Whether a co-resident prefill process answered (MP coordinator only).
 

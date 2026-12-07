@@ -394,10 +394,10 @@ class CoordinatorMixin:
                 self.context.set_ep_zmq_communicator(self.expert_parallel_zmq_communicator)
 
         # initialize zmq-based world communicator for consensus barriers
-        total_world_size = torch.distributed.get_world_size()
-        if total_world_size > 1:
+        world_group = self._engine_world_group()
+        if torch.distributed.get_world_size(world_group) > 1:
             self.world_zmq_communicator = AsyncZMQCommunicator(
-                self.zmq_context, process_group=None, hostname=hostname
+                self.zmq_context, process_group=world_group, hostname=hostname
             )
 
         if spawn_coordinator:
@@ -1132,7 +1132,7 @@ class CoordinatorMixin:
         return global_work, global_consensus == -1
 
     async def _world_barrier(self):
-        """World-wide ZMQ all-reduce barrier for global rank consensus.
+        """ZMQ all-reduce barrier across every engine rank (`_engine_world_group`).
 
         Used for all state transitions that require global synchronization:
         PAUSING → PAUSED, UNPAUSING → RUNNING, SUSPENDING → SUSPENDED,

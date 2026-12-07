@@ -25,7 +25,6 @@ from megatron.core.inference.apis import MegatronAsyncLLM, ServeConfig
 from megatron.core.inference.shards import build_inference_pg_collections_for_shards
 from megatron.core.inference.shards_spec import spec_declares_disaggregation
 from megatron.core.utils import configure_nvtx_profiling
-from megatron.inference.mps import build_engine_model, prefill_offload_config
 from megatron.inference.utils import (
     add_inference_args,
     get_inference_config_from_model_and_args,
@@ -83,13 +82,6 @@ def add_serve_args(parser: ArgumentParser) -> ArgumentParser:
         action="store_true",
         help="Avoid returning prompt token IDs by default for pure serving.",
     )
-    group.add_argument(
-        "--mps-prefill-store",
-        type=str,
-        default=None,
-        help="Pair each rank with a co-resident prefill process on its GPU (see "
-        "examples/inference/run_mps_server.sh). Node-local rendezvous file path.",
-    )
     return parser
 
 
@@ -105,13 +97,6 @@ def _build_model_and_inference_config(args):
         )
         inference_config = get_inference_config_from_model_and_args(model, args)
         inference_config.pg_collection = local_shard.pg_collection
-        return model, inference_config
-
-    if args.mps_prefill_store is not None:
-        # Weights, KV pages and recurrent state are shared with the prefill process.
-        model = build_engine_model(args, args.mps_prefill_store)
-        inference_config = get_inference_config_from_model_and_args(model, args)
-        inference_config.prefill_offload = prefill_offload_config(args.mps_prefill_store)
         return model, inference_config
 
     model = get_model_for_inference()
@@ -142,7 +127,8 @@ async def _serve(args, model, tokenizer, inference_config):
         await llm.serve(serve_config, blocking=True)
 
 
-def main():
+def initialize():
+    """Parse the server's arguments and initialize Megatron; returns the arguments."""
     args = parse_and_validate_args(
         extra_args_provider=add_serve_args,
         args_defaults={'no_load_rng': True, 'no_load_optim': True},
@@ -162,17 +148,23 @@ def main():
         cfg.profiling.use_nsys_profiler or cfg.profiling.use_pytorch_profiler
     ) and cfg.profiling.nvtx_ranges:
         configure_nvtx_profiling(True)
+    return args
 
-    tokenizer = get_tokenizer()
-    model, inference_config = _build_model_and_inference_config(args)
 
+def serve(args, model, inference_config):
+    """Serve HTTP requests until the server stops."""
     try:
-        asyncio.run(_serve(args, model, tokenizer, inference_config))
+        asyncio.run(_serve(args, model, get_tokenizer(), inference_config))
     except KeyboardInterrupt:
         print("Server process interrupted by user.")
     finally:
         if torch.distributed.is_initialized():
             torch.distributed.destroy_process_group()
+
+
+def main():
+    args = initialize()
+    serve(args, *_build_model_and_inference_config(args))
 
 
 if __name__ == "__main__":

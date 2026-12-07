@@ -14,6 +14,7 @@ from megatron.core.transformer.module import MegatronModule
 from megatron.core.utils import get_attr_wrapped_model
 
 if TYPE_CHECKING:
+    from megatron.core.inference.mps.channel import PairChannel
     from megatron.core.inference.shards_spec import InferenceShardSpec
 
 
@@ -492,18 +493,19 @@ class MultimodalPromptConfig:
 
 @dataclass
 class PrefillOffloadConfig:
-    """Pairing of an engine with a co-resident prefill process on the same GPU.
+    """Pairing of an engine rank with the co-resident prefill rank on its GPU.
 
-    The prefill process maps the engine's KV pages and recurrent-state buffers over
-    CUDA IPC and runs every prompt prefill the engine plans; the engine runs only
-    decode forwards. Both processes rendezvous through a node-local file store.
+    The prefill rank maps the engine's KV pages and recurrent-state buffers over CUDA
+    IPC and runs every prompt prefill the engine plans; the engine runs only decode
+    forwards. Engine and prefill ranks belong to one `torch.distributed` world.
     """
 
-    store_path: str
-    """Node-local `torch.distributed.FileStore` path shared with the prefill process."""
+    channel: "PairChannel"
+    """Messages to and from the prefill rank on this GPU."""
 
-    gpu_rank: int
-    """Global rank of this engine's GPU; selects its prefill partner."""
+    engine_group: torch.distributed.ProcessGroup
+    """Every engine rank of the deployment, without the prefill ranks. Takes the place
+    of the world in the engine's coordinator: its world barriers and communicator."""
 
 
 @dataclass

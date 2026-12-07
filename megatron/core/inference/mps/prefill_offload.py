@@ -6,19 +6,15 @@ Both processes run on the same GPU under CUDA MPS and address one copy of the KV
 pages and recurrent-state buffers. The engine keeps scheduling, page allocation, the
 prefix cache and the request lifecycle, and runs decode forwards only. For each wave
 of new prompts it plans pages and recurrent-state slots (`DynamicInferenceContext.
-plan_prefill`) and sends the plans to its prefill process, which computes them in
-place while the engine keeps decoding. Finished prompts join the decode batch through
-the same admission path a KV handoff uses.
+plan_prefill`) and sends the plans to the prefill rank on its GPU, which computes
+them in place while the engine keeps decoding. Finished prompts join the decode batch
+through the same admission path a KV handoff uses.
 """
 
-import pickle
 from collections import deque
 from dataclasses import replace
-from datetime import timedelta
-from multiprocessing.connection import Client
 
 import torch
-import torch.distributed as dist
 
 from megatron.core.inference.contexts.dynamic_context import ContextOverflowError
 from megatron.core.inference.disaggregation.decode_admission import (
@@ -35,23 +31,10 @@ from megatron.core.inference.inference_request import (
 from megatron.core.inference.mps.ipc import inference_state_arenas, ipc, rebuild_ipc
 
 
-def pair_store(store_path: str, gpu_rank: int) -> dist.PrefixStore:
-    """The node-local store an engine and its prefill process rendezvous through."""
-    store = dist.PrefixStore(f"gpu{gpu_rank}", dist.FileStore(store_path, -1))
-    # Covers the partner loading the checkpoint and capturing its CUDA graphs.
-    store.set_timeout(timedelta(hours=1))
-    return store
-
-
-def pair_socket(store_path: str, gpu_rank: int) -> str:
-    """The node-local socket the engine sends prefill waves over."""
-    return f"{store_path}.{gpu_rank}.sock"
-
-
 class PrefillOffloadEngine(DynamicInferenceEngine):
-    """Decode-only engine paired with a prefill process that shares its memory."""
+    """Decode-only engine paired with a prefill rank that shares its memory."""
 
-    # The prefill process's expert-parallel dummy forwards use the reserved slot, so they
+    # The prefill rank's expert-parallel dummy forwards use the reserved slot, so they
     # never write a recurrent-state slot that belongs to a live request.
     requires_recurrent_state_dummy_slot = True
 
@@ -64,33 +47,32 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
             raise ValueError("prefill_offload requires prefix caching")
         super().__init__(controller, context)
         self._offloaded = deque()  # request ids waiting for a prefill wave
-        self._wave = None  # [(request_id, plan)] the prefill process is computing
+        self._wave = None  # [(request_id, plan)] the prefill rank is computing
         self._round_done = False
         # (request_id, blocks, mamba_idx, first_token, first-token scores) ready for decode.
         self._prefilled = deque()
         # Requests between prompt chunks: request_id -> (blocks so far, recurrent-state slot).
         self._chunked = {}
 
-        # Hand the prefill process this engine's KV and recurrent-state memory, then map
+        # Hand the prefill rank this engine's KV and recurrent-state memory, then map
         # the buffers its forward extracts prefix-cache states into.
-        store = pair_store(offload.store_path, offload.gpu_rank)
+        self._channel = offload.channel
+        self._engine_group = offload.engine_group
         self._ready = torch.cuda.Event(interprocess=True)
         self._ready.record()
-        store.set(
-            "engine",
-            pickle.dumps(
-                dict(
-                    arenas={n: ipc(t) for n, t in inference_state_arenas(context).items()},
-                    ready=self._ready.ipc_handle(),
-                )
-            ),
+        self._channel.send(
+            dict(
+                arenas={n: ipc(t) for n, t in inference_state_arenas(context).items()},
+                ready=self._ready.ipc_handle(),
+            )
         )
-        peer = pickle.loads(store.get("prefill"))
+        peer = self._channel.recv()
         self._scratch = {name: rebuild_ipc(desc) for name, desc in peer["scratch"].items()}
-        # A wave must fit the prefill process's step budget, not this engine's.
+        # A wave must fit the prefill rank's step budget, not this engine's.
         self._wave_tokens = peer["max_tokens"]
         self._wave_requests = peer["max_requests"]
-        self._conn = Client(pair_socket(offload.store_path, offload.gpu_rank), family="AF_UNIX")
+        # The prefill rank's answer to the current round (the first asks for a wave).
+        self._reply = self._channel.recv_async()
 
     # ------------------------------------------------------------------
     # Engine-loop hooks
@@ -98,7 +80,7 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
 
     @property
     def pending_kv_import_count(self) -> int:
-        """Prompts queued for, or being computed by, the prefill process."""
+        """Prompts queued for, or being computed by, the prefill rank."""
         return len(self._offloaded) + len(self._wave or ()) + len(self._prefilled)
 
     @property
@@ -107,7 +89,7 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
         return self.context.max_sequence_length
 
     def _unsupported_request_error(self, request):
-        """Prompt log-probs are not produced by the prefill process."""
+        """Prompt log-probs are not produced by the prefill rank."""
         params = request.sampling_params
         if (params.return_log_probs or params.top_n_logprobs > 0) and not (
             params.skip_prompt_log_probs
@@ -121,32 +103,43 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
         return bool(self._prefilled)
 
     def schedule_requests(self) -> int:
-        """Receive requests, collect prefill results and answer the prefill process."""
+        """Receive requests, collect prefill results and answer the prefill rank."""
         result = super().schedule_requests()
-        # Every new or evicted prompt goes to the prefill process, so the engine's own
+        # Every new or evicted prompt goes to the prefill rank, so the engine's own
         # admission path only ever sees prefilled requests.
         self._offloaded.extend(self.waiting_request_ids)
         self.waiting_request_ids.clear()
         if self._round_done:
             self._round_done = False
-            # The model-parallel coordinator saw its prefill process answer; every peer's
-            # prefill process finished the same joint forward, so its answer is there too.
-            reply = self._conn.recv()
+            # The model-parallel coordinator saw its prefill rank answer; every peer's
+            # prefill rank finished the same joint forward, so its answer is there too.
+            reply = self._reply.result()
             if reply is not None:
                 self._collect_wave(reply)
             # Each answer is one round of the prefill replica: every engine sends what
             # accumulated since the last round, possibly nothing, and the prefill ranks run
             # one joint forward if any of them has prompts.
-            self._conn.send(self._start_wave())
+            self._channel.send(self._start_wave())
+            self._reply = self._channel.recv_async()
         return result
 
+    def _engine_world_group(self):
+        return self._engine_group
+
     def _prefill_round_done(self) -> bool:
-        return self._conn.poll()
+        return self._reply.done()
 
     def _on_prefill_round_done(self) -> None:
         # Model-parallel peers must admit the same prompts and plan the same waves at the
         # same step, so they act on the coordinator's broadcast decision.
         self._round_done = True
+
+    async def shutdown(self):
+        """Stop the prefill rank once it answers its current round."""
+        await super().shutdown()
+        self._reply.result()
+        self._channel.send(None)
+        self._channel.close()
 
     def schedule_waiting_requests(self) -> None:
         """Admit prefilled prompts into the decode batch."""
@@ -210,7 +203,7 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
                 break
             self._offloaded.popleft()
             wave.append((request.request_id, plan))
-            # Plain lists only: tensors would be pickled through shared memory.
+            # Plain lists only: a tensor would be pickled with its storage.
             blocks = plan.new_block_ids.tolist() if plan.new_block_ids is not None else None
             messages.append(
                 (
@@ -227,7 +220,7 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
             if tokens >= self._wave_tokens:
                 break
         if wave:
-            # The prefill process waits for this engine's page initialization and
+            # The prefill rank waits for this engine's page initialization and
             # prefix-cache commits before writing the same memory.
             self._ready.record()
             self._wave = wave
@@ -268,7 +261,7 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
             self._wave, first_tokens, scores, strict=True
         ):
             request = self.get_request(request_id)
-            # The prefill process has written these blocks; let later prompts reuse them.
+            # The prefill rank has written these blocks; let later prompts reuse them.
             context.register_prefill_plan(request, plan)
             blocks = list(plan.prior_block_ids) + list(plan.match.matched_block_ids)
             if plan.new_block_ids is not None:

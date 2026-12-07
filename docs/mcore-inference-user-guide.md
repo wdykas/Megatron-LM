@@ -876,11 +876,18 @@ yet covered — notably video, audio, and pipeline parallelism.
 
 Prefill and decode can also run as two processes on every GPU under CUDA MPS,
 sharing one copy of the weights and of the KV pages and recurrent-state buffers
-through CUDA IPC. Each GPU runs a native server rank (scheduling, prefix cache,
-decode forwards) and a prefill process. For each wave of new prompts the server
+through CUDA IPC. Each GPU runs a server engine rank (scheduling, prefix cache,
+decode forwards) and a prefill rank. For each wave of new prompts the engine
 plans pages, prefix-cache hits and recurrent-state slots, and the prefill
-process computes those prompts in place while the server keeps decoding.
+rank computes those prompts in place while the engine keeps decoding.
 Finished prompts join the decode batch without copying any state.
+
+Both roles are ranks of one `torch.distributed` world, launched by one torchrun
+per node with two workers per GPU: global ranks `0..G-1` are the engine ranks
+(one per GPU, in GPU order) and the next `G` ranks are the prefill ranks. Each
+role builds its own model-parallel groups, and the engines' coordinator,
+barriers and HTTP frontend involve only engine ranks. The two ranks of a GPU
+exchange IPC handles and prefill rounds over a pair of two-rank gloo groups.
 
 Decode uses the server's `--expert-model-parallel-size`, which divides the GPU
 count. Prefill can use a smaller expert-parallel size, as replicas whose ranks
@@ -896,8 +903,9 @@ bash examples/inference/run_mps_server.sh "${MODEL_ARGS[@]}" \
 
 Run the launcher once per node; for several nodes set `NNODES`, `NODE_RANK`,
 `MASTER_ADDR` and `MASTER_PORT`. The launcher starts a private MPS daemon on its
-node and stops it when the workers exit. Clients use the server's usual HTTP
-endpoints on the first node.
+node, applies each role's MPS active-thread percentage and client priority to its
+workers before they initialize CUDA, and stops the daemon when the workers exit.
+Clients use the server's usual HTTP endpoints on the first node.
 
 With tensor parallelism both processes use the server's
 `--tensor-model-parallel-size`, and the prefill expert-parallel size must equal the
