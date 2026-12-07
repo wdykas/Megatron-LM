@@ -174,13 +174,8 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
                 self._complete_without_forward(request)
                 continue
             # Prompts longer than the prefill budget run as consecutive chunks, one per wave.
-            budget = self._wave_tokens - tokens
-            chunk = min(request.remaining_prompt_length, budget)
-            if (
-                chunk < request.remaining_prompt_length
-                and wave
-                and chunk < context.block_size_tokens
-            ):
+            chunk = self._chunk_length(request, self._wave_tokens - tokens, first=not wave)
+            if chunk is None:
                 break
             prior, mamba_idx = self._chunked.get(request.request_id, ([], None))
             if request.finished_chunk_token_count and not prior:
@@ -220,6 +215,32 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
             self._ready.record()
             self._wave = wave
         return messages
+
+    def _chunk_length(self, request, budget: int, first: bool):
+        """Prompt tokens the request's next chunk spans, or None to wait for the next wave.
+
+        As in native chunked prefill, a cached prefix does not consume the budget: a first
+        chunk spans the skippable prefix plus up to `budget` computed tokens. Otherwise a
+        long cached prefix would be recomputed chunk by chunk, since only a first chunk can
+        restore a cached recurrent state. A partial chunk ends on a block boundary so the
+        recurrent states at later block boundaries stay extractable; the first chunk of a
+        wave may end elsewhere when the budget holds less than a block.
+        """
+        context = self.context
+        remaining = request.remaining_prompt_length
+        skip = 0
+        if request.finished_chunk_token_count == 0:
+            skip = context._compute_prefix_match(request, remaining).prefix_skip_tokens
+            skip = min(skip, remaining - 1)
+        chunk = skip + min(remaining - skip, budget)
+        if chunk < remaining:
+            block_size = context.block_size_tokens
+            end = (request.finished_chunk_token_count + chunk) // block_size * block_size
+            if end - request.finished_chunk_token_count > skip:
+                chunk = end - request.finished_chunk_token_count
+            elif not first:
+                return None
+        return chunk
 
     def _collect_wave(self, reply) -> None:
         first_tokens, commit = reply
