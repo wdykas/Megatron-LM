@@ -221,9 +221,12 @@ def _checkpoint_dir(checkpoint_name: str, ckpt_type) -> str:
     return checkpoint_name
 
 
-def _read_checkpoint_run_config(state_dict, checkpoint_name, ckpt_type) -> Optional[dict]:
+def _read_checkpoint_run_config(
+    state_dict, checkpoint_name, ckpt_type, group=None
+) -> Optional[dict]:
     """The run config saved with a checkpoint: the common payload of a local checkpoint, the YAML
-    sidecar of every other kind. None for checkpoints written before it was saved."""
+    sidecar of every other kind. None for checkpoints written before it was saved. ``group``: the
+    ranks reading the checkpoint together (default: every rank)."""
     if ckpt_type == CheckpointType.LOCAL:
         return state_dict.get('run_config')
     from megatron.training.utils.checkpoint_utils import (
@@ -233,7 +236,7 @@ def _read_checkpoint_run_config(state_dict, checkpoint_name, ckpt_type) -> Optio
 
     config_filename = get_checkpoint_run_config_filename(_checkpoint_dir(checkpoint_name, ckpt_type))
     if maybe_msc.os.path.exists(config_filename):
-        return read_run_config(config_filename)
+        return read_run_config(config_filename, group=group)
     return None
 
 
@@ -270,24 +273,25 @@ def resolve_checkpoint_load_dir(
 
 
 def _resolve_load_iteration(
-    load_dir: Optional[str], *, ckpt_step: Optional[int] = None
+    load_dir: Optional[str], *, ckpt_step: Optional[int] = None, group=None
 ) -> tuple[int, bool, str]:
     """The iteration and release flag a load directory points at: ``latest_train_state.pt`` when
     present (the authoritative tracker since the train state owns the resume facts), the legacy
     ``latest_checkpointed_iteration.txt`` otherwise; ``(-1, False, ...)`` when neither exists. The
     third item names the legacy tracker, for the message of a missing checkpoint. An explicit
-    ``ckpt_step`` overrides the tracked iteration."""
+    ``ckpt_step`` overrides the tracked iteration. ``group``: the ranks reading the checkpoint
+    together (default: every rank)."""
     iteration, release = -1, False
     tracker_filename = 'because load directory is not defined'
     if load_dir is not None:
         latest_state_filename = get_checkpoint_train_state_filename(load_dir, prefix="latest")
         if file_exists(latest_state_filename):
-            latest_ckpt_state = read_train_state(latest_state_filename)
+            latest_ckpt_state = read_train_state(latest_state_filename, group=group)
             iteration, release = latest_ckpt_state.iteration, latest_ckpt_state.release
         else:
             tracker_filename = get_checkpoint_tracker_filename(load_dir)
             if maybe_msc.os.path.isfile(tracker_filename):
-                iteration, release = read_metadata(tracker_filename)
+                iteration, release = read_metadata(tracker_filename, group=group)
     if ckpt_step:
         iteration = ckpt_step
     return iteration, release, tracker_filename
@@ -547,9 +551,10 @@ def checkpoint_exists(checkpoints_path):
     ) or maybe_msc.os.path.isfile(get_checkpoint_tracker_filename(checkpoints_path))
 
 
-def read_metadata(tracker_filename):
+def read_metadata(tracker_filename, group=None):
     # Read the tracker file and either set the iteration or
-    # mark it as a release checkpoint.
+    # mark it as a release checkpoint. ``group``: the ranks reading the checkpoint
+    # together (default: every rank).
     iteration = -1
     release = False
 
@@ -570,7 +575,7 @@ def read_metadata(tracker_filename):
     # Get the max iteration retrieved across the ranks.
     if torch.distributed.is_initialized():
         iters_cuda = torch.tensor([iteration], dtype=torch.long, device='cuda')
-        torch.distributed.all_reduce(iters_cuda, op=torch.distributed.ReduceOp.MAX)
+        torch.distributed.all_reduce(iters_cuda, op=torch.distributed.ReduceOp.MAX, group=group)
         max_iter = iters_cuda[0].item()
 
         # We should now have all the same iteration.
@@ -2375,7 +2380,7 @@ def _load_base_checkpoint(
         non_persistent_global_dir, checkpoint, checkpointing_context
     )
     iteration, release, tracker_filename = _resolve_load_iteration(
-        load_dir, ckpt_step=checkpoint.ckpt_step
+        load_dir, ckpt_step=checkpoint.ckpt_step, group=checkpoint_group
     )
 
     # Record the iteration loaded (stored separately from args to avoid
@@ -2415,7 +2420,7 @@ def _load_base_checkpoint(
                 f"'{tracker_filename}'). Exiting with a non-zero status. <<"
             )
             if torch.distributed.is_initialized():
-                torch.distributed.barrier()
+                torch.distributed.barrier(group=checkpoint_group)
             # Exit non-zero so that callers (e.g. CI harnesses) detect the missing
             # checkpoint as a failure instead of silently treating exit code 0 as success.
             sys.exit(1)
@@ -3014,6 +3019,7 @@ def load_checkpoint(
                 args,
                 rank0=True,
                 checkpointing_context=checkpointing_context,
+                checkpoint_group=checkpoint_group,
                 checkpoint=checkpoint,
                 finetune=finetune,
                 use_megatron_fsdp=use_megatron_fsdp,
@@ -3047,7 +3053,7 @@ def load_checkpoint(
     load_kwargs = {}
     checkpoint_config_read = state_dict is not None
     checkpoint_config = (
-        _read_checkpoint_run_config(state_dict, checkpoint_name, ckpt_type)
+        _read_checkpoint_run_config(state_dict, checkpoint_name, ckpt_type, checkpoint_group)
         if checkpoint_config_read else None
     )
     checkpoint_model = (checkpoint_config or {}).get('model')
@@ -3498,7 +3504,9 @@ def load_checkpoint(
     # Legacy checkpoints are first read here. Convert the state dict itself so
     # --load-main-params-from-ckpt observes the same rows as model.load_state_dict.
     if not checkpoint_config_read:
-        checkpoint_config = _read_checkpoint_run_config(state_dict, checkpoint_name, ckpt_type)
+        checkpoint_config = _read_checkpoint_run_config(
+            state_dict, checkpoint_name, ckpt_type, checkpoint_group
+        )
     validate_glu_layout(state_dict, release)
     state_dict = prepare_glu_checkpoint_for_load(state_dict, args)
 
@@ -3524,7 +3532,7 @@ def load_checkpoint(
             _checkpoint_dir(checkpoint_name, ckpt_type)
         )
         if file_exists(train_state_filename):
-            ckpt_train_state = read_train_state(train_state_filename)
+            ckpt_train_state = read_train_state(train_state_filename, group=checkpoint_group)
 
     # Set iteration.
     if finetune or release:
@@ -3692,7 +3700,7 @@ def load_checkpoint(
                 # This code should not be reached when reading from a non_persistent checkpoint
                 assert not is_torch_dist
                 iteration, release, _ = _resolve_load_iteration(
-                    load_dir, ckpt_step=checkpoint.ckpt_step
+                    load_dir, ckpt_step=checkpoint.ckpt_step, group=checkpoint_group
                 )
                 model_checkpoint_name = get_checkpoint_name(load_dir, iteration, release)
                 optim_checkpoint_name = get_distributed_optimizer_checkpoint_name(
@@ -3874,7 +3882,7 @@ def load_checkpoint(
 
     # Some utilities want to load a checkpoint without distributed being initialized
     if torch.distributed.is_initialized():
-        torch.distributed.barrier()
+        torch.distributed.barrier(group=checkpoint_group)
 
     _tp_r = get_pg_rank(tp_group) if tp_group is not None else mpu.get_tensor_model_parallel_rank()
     _tp_w = (

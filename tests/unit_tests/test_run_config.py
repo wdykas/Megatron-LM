@@ -186,7 +186,7 @@ class TestReadRunConfigDistributed:
 
         broadcasted = []
 
-        def _fake_broadcast(obj_list, src=0):
+        def _fake_broadcast(obj_list, src=0, group=None):
             broadcasted.append(obj_list[0])
 
         with (
@@ -206,7 +206,7 @@ class TestReadRunConfigDistributed:
         run_config_path = tmp_path / "run_config.yaml"
         broadcast_result = {"_target_": "some.Config", "train": {"global_batch_size": 8}}
 
-        def _fake_broadcast(obj_list, src=0):
+        def _fake_broadcast(obj_list, src=0, group=None):
             obj_list[0] = broadcast_result
 
         with (
@@ -224,7 +224,7 @@ class TestReadRunConfigDistributed:
     def test_rank0_read_error_raises_on_all_ranks(self, tmp_path):
         missing_path = tmp_path / "does_not_exist.yaml"
 
-        def _fake_broadcast(obj_list, src=0):
+        def _fake_broadcast(obj_list, src=0, group=None):
             pass
 
         with (
@@ -245,7 +245,7 @@ class TestReadRunConfigDistributed:
             "msg": f"ERROR: Unable to load config file {missing_path}: boom",
         }
 
-        def _fake_broadcast(obj_list, src=0):
+        def _fake_broadcast(obj_list, src=0, group=None):
             obj_list[0] = rank0_error
 
         with (
