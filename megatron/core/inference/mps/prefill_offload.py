@@ -65,7 +65,7 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
         super().__init__(controller, context)
         self._offloaded = deque()  # request ids waiting for a prefill wave
         self._wave = None  # [(request_id, plan)] the prefill process is computing
-        self._tp_group = offload.tp_group
+        self._round_done = False
         self._prefilled = deque()  # (request_id, blocks, mamba_idx, first_token) for decode
         # Requests between prompt chunks: request_id -> (blocks so far, recurrent-state slot).
         self._chunked = {}
@@ -117,7 +117,10 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
         # admission path only ever sees prefilled requests.
         self._offloaded.extend(self.waiting_request_ids)
         self.waiting_request_ids.clear()
-        if self._reply_ready():
+        if self._round_done:
+            self._round_done = False
+            # The model-parallel coordinator saw its prefill process answer; every peer's
+            # prefill process finished the same joint forward, so its answer is there too.
             reply = self._conn.recv()
             if reply is not None:
                 self._collect_wave(reply)
@@ -127,18 +130,13 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
             self._conn.send(self._start_wave())
         return result
 
-    def _reply_ready(self) -> bool:
-        """Whether the prefill process answered, on every tensor-parallel peer.
+    def _prefill_round_done(self) -> bool:
+        return self._conn.poll()
 
-        Tensor-parallel engines must admit the same prompts and plan the same waves at the
-        same step, so they act on their prefill processes' answers together.
-        """
-        ready = self._conn.poll()
-        if self._tp_group is not None:
-            flag = torch.tensor([int(ready)], dtype=torch.int32)
-            dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=self._tp_group)
-            ready = bool(flag.item())
-        return ready
+    def _on_prefill_round_done(self) -> None:
+        # Model-parallel peers must admit the same prompts and plan the same waves at the
+        # same step, so they act on the coordinator's broadcast decision.
+        self._round_done = True
 
     def schedule_waiting_requests(self) -> None:
         """Admit prefilled prompts into the decode batch."""

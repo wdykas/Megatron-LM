@@ -149,11 +149,7 @@ def _lockstep_gloo_group(*groups):
 
 def prefill_offload_config(store_path: str) -> PrefillOffloadConfig:
     """The engine's pairing with this GPU's prefill process."""
-    return PrefillOffloadConfig(
-        store_path=store_path,
-        gpu_rank=dist.get_rank(),
-        tp_group=_lockstep_gloo_group(parallel_state.get_tensor_model_parallel_group()),
-    )
+    return PrefillOffloadConfig(store_path=store_path, gpu_rank=dist.get_rank())
 
 
 def run_prefill_worker(args: Namespace, store_path: str) -> None:
