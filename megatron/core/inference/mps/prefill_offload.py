@@ -46,6 +46,8 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
         if not context.enable_prefix_caching:
             raise ValueError("prefill_offload requires prefix caching")
         super().__init__(controller, context)
+        # Planned prompts hold pages and recurrent-state slots before they own a row.
+        context.kv_transfer_enabled = True
         self._offloaded = deque()  # request ids waiting for a prefill wave
         self._wave = None  # [(request_id, plan)] the prefill rank is computing
         self._round_done = False
@@ -104,7 +106,16 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
 
     def schedule_requests(self) -> int:
         """Receive requests, collect prefill results and answer the prefill rank."""
+        # Requests the last step evicted for memory; they resume first, as natively,
+        # behind a prompt that is between chunks.
+        evicted = list(self.waiting_request_ids)
+        self.waiting_request_ids.clear()
         result = super().schedule_requests()
+        if evicted:
+            chunked = []
+            while self._offloaded and self._offloaded[0] in self._chunked:
+                chunked.append(self._offloaded.popleft())
+            self._offloaded.extendleft(reversed(chunked + evicted))
         # Every new or evicted prompt goes to the prefill rank, so the engine's own
         # admission path only ever sees prefilled requests.
         self._offloaded.extend(self.waiting_request_ids)
@@ -187,6 +198,20 @@ class PrefillOffloadEngine(DynamicInferenceEngine):
             chunk = self._chunk_length(request, self._wave_tokens - tokens, first=not wave)
             if chunk is None:
                 break
+            # Admit as native scheduling does: a new prompt waits while decode requests are
+            # paused for memory, and any chunk needs pages beyond the decode reserve.
+            # (The token check is the decode step budget; prefill tokens have their own.)
+            continuing = request.request_id in self._chunked
+            can_add, _, kv_available = context.check_availability(request, chunk)
+            if not kv_available or not (continuing or can_add):
+                break
+            if not continuing:
+                # A planned prompt holds its pages until it joins the decode batch; keep the
+                # next page of every running request free so decodes are not evicted for it.
+                allocator = context.kv_block_allocator
+                needed = context._compute_prefix_match(request, chunk).num_blocks_from_pool
+                if allocator.get_allocatable_count() < needed + context.total_request_count:
+                    break
             prior, mamba_idx = self._chunked.get(request.request_id, ([], None))
             if request.finished_chunk_token_count and not prior:
                 raise RuntimeError(
