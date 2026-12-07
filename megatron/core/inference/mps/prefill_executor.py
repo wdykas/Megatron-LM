@@ -45,14 +45,14 @@ class PrefillExecutor:
             its controller and context are used.
         store_path (str): Rendezvous store path shared with the paired engine.
         gpu_rank (int): Global rank of this GPU in the paired engine's world.
-        ep_group: Gloo group of the prefill ranks sharing this executor's experts, or
-            None when this executor runs the whole expert set.
+        lockstep_group: Gloo group of the prefill ranks whose forwards run collectives with
+            this executor's (expert- and tensor-parallel peers), or None when it runs alone.
     """
 
-    def __init__(self, engine, store_path: str, gpu_rank: int, ep_group=None):
+    def __init__(self, engine, store_path: str, gpu_rank: int, lockstep_group=None):
         self.controller = engine.controller
         self.context = engine.context
-        self.ep_group = ep_group
+        self.lockstep_group = lockstep_group
         metadata = self.context.mamba_metadata
         scratch = {}
         if isinstance(metadata, PrefixCachedMambaMetadata):
@@ -100,9 +100,9 @@ class PrefillExecutor:
             self._conn.send(None)
             while True:
                 wave = self._conn.recv()
-                if self.ep_group is not None:
+                if self.lockstep_group is not None:
                     flag.fill_(bool(wave))
-                    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=self.ep_group)
+                    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=self.lockstep_group)
                     any_wave = bool(flag.item())
                 else:
                     any_wave = bool(wave)

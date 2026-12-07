@@ -22,11 +22,10 @@ sys.path.append(
 )
 
 from megatron.core.inference.apis import MegatronAsyncLLM, ServeConfig
-from megatron.core.inference.config import PrefillOffloadConfig
 from megatron.core.inference.shards import build_inference_pg_collections_for_shards
 from megatron.core.inference.shards_spec import spec_declares_disaggregation
 from megatron.core.utils import configure_nvtx_profiling
-from megatron.inference.mps import build_engine_model
+from megatron.inference.mps import build_engine_model, prefill_offload_config
 from megatron.inference.utils import (
     add_inference_args,
     get_inference_config_from_model_and_args,
@@ -112,9 +111,7 @@ def _build_model_and_inference_config(args):
         # Weights, KV pages and recurrent state are shared with the prefill process.
         model = build_engine_model(args, args.mps_prefill_store)
         inference_config = get_inference_config_from_model_and_args(model, args)
-        inference_config.prefill_offload = PrefillOffloadConfig(
-            store_path=args.mps_prefill_store, gpu_rank=dist.get_rank()
-        )
+        inference_config.prefill_offload = prefill_offload_config(args.mps_prefill_store)
         return model, inference_config
 
     model = get_model_for_inference()

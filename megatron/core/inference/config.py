@@ -505,6 +505,13 @@ class PrefillOffloadConfig:
     gpu_rank: int
     """Global rank of this engine's GPU; selects its prefill partner."""
 
+    tp_group: Optional[torch.distributed.ProcessGroup] = None
+    """CPU group of the engine ranks holding this model replica's tensor-parallel shards.
+
+    They hand their prefill processes identical waves, so they agree on when to start one.
+    None without tensor parallelism.
+    """
+
 
 @dataclass
 class InferenceConfig:

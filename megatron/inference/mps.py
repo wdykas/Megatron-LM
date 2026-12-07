@@ -19,6 +19,7 @@ import torch.distributed as dist
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from megatron.core import parallel_state
+from megatron.core.inference.config import PrefillOffloadConfig
 from megatron.core.inference.engine_factory import build_dynamic_inference_engine
 from megatron.core.inference.mps.ipc import (
     bind_decode_weights,
@@ -42,11 +43,13 @@ DECODE_EP_ENV = "MPS_DECODE_EP"
 
 
 def _check_parallelism(args: Namespace) -> None:
-    if args.tensor_model_parallel_size != 1 or args.pipeline_model_parallel_size != 1:
-        raise ValueError("Co-resident MPS serving runs TP1 and PP1")
+    if args.pipeline_model_parallel_size != 1:
+        raise ValueError("Co-resident MPS serving runs PP1")
+    if args.expert_tensor_parallel_size != 1:
+        raise ValueError("Co-resident MPS serving runs expert tensor parallelism 1")
 
 
-def assign_prefill_rank(prefill_ep: int, decode_ep: int) -> None:
+def assign_prefill_rank(prefill_ep: int, decode_ep: int, tp: int = 1) -> None:
     """Place this prefill rank so its experts cover its GPU's decode experts.
 
     Call before `torch.distributed` initializes. The engine's expert-parallel groups are
@@ -54,6 +57,10 @@ def assign_prefill_rank(prefill_ep: int, decode_ep: int) -> None:
     slice of the experts. The prefill rank sharing GPU r must own a superset of that
     slice so the engine can map its weights (see `prefill_device_order`); each block of
     GPUs holds `decode_ep // prefill_ep` prefill replicas.
+
+    With tensor parallelism both jobs use the same size, and a GPU's prefill rank must
+    hold the same tensor-parallel shard as its engine rank, so the expert-parallel sizes
+    must match: a smaller prefill size would move ranks across tensor-parallel groups.
     """
     gpu_rank = int(os.environ["RANK"])
     world = int(os.environ["WORLD_SIZE"])
@@ -61,6 +68,10 @@ def assign_prefill_rank(prefill_ep: int, decode_ep: int) -> None:
         raise ValueError(
             f"Prefill expert parallelism ({prefill_ep}) must divide the engine's "
             f"({decode_ep}), which must divide the GPU count ({world})"
+        )
+    if tp > 1 and prefill_ep != decode_ep:
+        raise ValueError(
+            "With tensor parallelism the prefill and engine expert-parallel sizes must match"
         )
     block, slot = divmod(gpu_rank, decode_ep)
     os.environ[GPU_RANK_ENV] = str(gpu_rank)
@@ -86,7 +97,10 @@ def build_engine_model(args: Namespace, store_path: str):
     decode_ep = args.expert_model_parallel_size
     if parallel_state.get_expert_model_parallel_rank() != gpu_rank % decode_ep:
         raise ValueError("The engine's expert-parallel groups must be contiguous GPU blocks")
-    weights = pickle.loads(pair_store(store_path, gpu_rank).get("weights"))
+    store = pair_store(store_path, gpu_rank)
+    weights = pickle.loads(store.get("weights"))
+    if int(store.get("tp_rank")) != parallel_state.get_tensor_model_parallel_rank():
+        raise ValueError("The prefill process on this GPU holds another tensor-parallel shard")
     verify_mps_client("engine")
     groups = ProcessGroupCollection.use_mpu_process_groups()
     args.perform_initialization = False
@@ -97,19 +111,49 @@ def build_engine_model(args: Namespace, store_path: str):
     return bind_decode_weights(model, weights)
 
 
-def _expert_parallel_gloo_group():
-    """A CPU group over this rank's expert-parallel peers, or None without peers."""
-    ep_group = parallel_state.get_expert_model_parallel_group()
-    if dist.get_world_size(ep_group) == 1:
-        return None
-    groups = [None] * dist.get_world_size()
-    dist.all_gather_object(groups, tuple(dist.get_process_group_ranks(ep_group)))
-    mine = None
-    for ranks in sorted(set(groups)):
-        group = dist.new_group(list(ranks), backend="gloo")
+def _lockstep_gloo_group(*groups):
+    """A CPU group over the ranks that must step together with this one, or None alone.
+
+    Ranks sharing any of `groups` (for example tensor- or expert-parallel groups) run
+    collectives together; the result is the closure of those groups over the world.
+    """
+    world = dist.get_world_size()
+    mine = [tuple(dist.get_process_group_ranks(g)) for g in groups if g is not None]
+    everyone = [None] * world
+    dist.all_gather_object(everyone, mine)
+    parent = list(range(world))
+
+    def root(rank):
+        while parent[rank] != rank:
+            parent[rank] = parent[parent[rank]]
+            rank = parent[rank]
+        return rank
+
+    for rank_groups in everyone:
+        for ranks in rank_groups:
+            for rank in ranks[1:]:
+                parent[root(rank)] = root(ranks[0])
+    components = {}
+    for rank in range(world):
+        components.setdefault(root(rank), []).append(rank)
+    result = None
+    # Every rank creates every group, in the same order.
+    for ranks in sorted(components.values()):
+        if len(ranks) == 1:
+            continue
+        group = dist.new_group(ranks, backend="gloo")
         if dist.get_rank() in ranks:
-            mine = group
-    return mine
+            result = group
+    return result
+
+
+def prefill_offload_config(store_path: str) -> PrefillOffloadConfig:
+    """The engine's pairing with this GPU's prefill process."""
+    return PrefillOffloadConfig(
+        store_path=store_path,
+        gpu_rank=dist.get_rank(),
+        tp_group=_lockstep_gloo_group(parallel_state.get_tensor_model_parallel_group()),
+    )
 
 
 def run_prefill_worker(args: Namespace, store_path: str) -> None:
@@ -127,6 +171,7 @@ def run_prefill_worker(args: Namespace, store_path: str) -> None:
     # allocated by the engine process, so hand the memory back to the device.
     torch.cuda.empty_cache()
     store.set("weights", pickle.dumps(weights))
+    store.set("tp_rank", str(parallel_state.get_tensor_model_parallel_rank()))
     config = get_inference_config_from_model_and_args(model, args)
     engine = build_dynamic_inference_engine(
         model=model,
@@ -135,5 +180,9 @@ def run_prefill_worker(args: Namespace, store_path: str) -> None:
         engine_cls=PrefillExecutorEngine,
         shared_cache=PrefillExecutor.engine_memory(store_path, gpu_rank),
     )
-    ep_group = _expert_parallel_gloo_group()
-    PrefillExecutor(engine, store_path, gpu_rank, ep_group).run()
+    # Expert-parallel peers run joint forwards, tensor-parallel peers identical ones.
+    lockstep = _lockstep_gloo_group(
+        parallel_state.get_expert_model_parallel_group(),
+        parallel_state.get_tensor_model_parallel_group(),
+    )
+    PrefillExecutor(engine, store_path, gpu_rank, lockstep).run()

@@ -899,8 +899,10 @@ Run the launcher once per node; for several nodes set `NNODES`, `NODE_RANK`,
 node and stops it when the workers exit. Clients use the server's usual HTTP
 endpoints on the first node.
 
-This mode requires prefix caching and TP1, and does not support speculative
-decoding, chunked prefill or prompt log-probs.
+With tensor parallelism both processes use the server's
+`--tensor-model-parallel-size`, and the prefill expert-parallel size must equal the
+server's. This mode requires prefix caching, PP1 and expert tensor parallelism 1,
+and does not support speculative decoding, chunked prefill or prompt log-probs.
 
 ### Native HTTP serving on separate GPUs
 
