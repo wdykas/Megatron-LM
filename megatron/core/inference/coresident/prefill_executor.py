@@ -23,6 +23,10 @@ from typing import Hashable, Optional
 import torch
 import torch.distributed as dist
 
+from megatron.core.inference.communication.torch_symm_triton.kernel_config import (
+    CollectiveGridLimit,
+)
+
 from megatron.core.inference.contexts.attention_context.mamba_metadata import (
     PrefixCachedMambaMetadata,
 )
@@ -64,6 +68,9 @@ class SmLevel:
     graph_set: Optional[Hashable] = None
     """The context's CUDA graph set captured on `stream` (a graph runs on the SMs of the
     stream it was captured on)."""
+    collective_blocks: Optional[int] = None
+    """Grid cap of prefill's spinning collectives on this level (`CollectiveGridLimit`);
+    None for the config's."""
 
 
 class PrefillExecutor:
@@ -200,6 +207,10 @@ class PrefillExecutor:
                 previous, level = level, self.sm_levels[index]
                 level.stream.wait_stream(previous.stream)
                 self.context.cuda_graph_set = level.graph_set
+                # Eager steps launch with the level's cap; its graphs were captured with it.
+                # A level without its own cap keeps the process's cap.
+                if level.collective_blocks is not None:
+                    CollectiveGridLimit.max_blocks = level.collective_blocks
                 with torch.cuda.stream(level.stream):
                     if wave:
                         reply = self._prefill(wave)

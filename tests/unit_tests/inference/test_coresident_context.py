@@ -107,3 +107,62 @@ def test_split_partitions_run_cluster_kernels(small_share):
         _cluster_kernels(partition.stream)
 
 
+def test_collective_grid_limit_is_per_role():
+    from megatron.core.inference.communication.torch_symm_triton.kernel_config import (
+        SYMM_MEM_KERNEL_CONFIG,
+        CollectiveGridLimit,
+        collective_block_limit,
+    )
+
+    default = SYMM_MEM_KERNEL_CONFIG.max_num_blocks
+    assert collective_block_limit() == default
+    assert collective_block_limit(16) == 16
+    with inference_role("decode"):
+        CollectiveGridLimit.max_blocks = 8
+    with inference_role("prefill"):
+        CollectiveGridLimit.max_blocks = 64
+    try:
+        with inference_role("decode"):
+            assert collective_block_limit() == 8 and collective_block_limit(4) == 4
+        with inference_role("prefill"):
+            assert collective_block_limit() == 64
+        assert collective_block_limit() == default
+        # Each family has its own cap; others fall back to the role's.
+        with inference_role("decode"):
+            CollectiveGridLimit.family_blocks = {"ep": 8, "tp": 32}
+            CollectiveGridLimit.max_blocks = 32
+            assert collective_block_limit(family="ep") == 8
+            assert collective_block_limit(64, "tp") == 32 and collective_block_limit(16, "tp") == 16
+            assert collective_block_limit() == 32
+        with inference_role("prefill"):
+            assert collective_block_limit(family="tp") == 64
+    finally:
+        for role in ("decode", "prefill"):
+            with inference_role(role):
+                CollectiveGridLimit.max_blocks = None
+                CollectiveGridLimit.family_blocks = None
+
+
+def test_prefill_collective_blocks_leave_room_for_decode():
+    from megatron.inference.coresident import (
+        decode_collective_blocks,
+        feasible_prefill_levels,
+        prefill_collective_blocks,
+    )
+
+    total = 152
+    decode = decode_collective_blocks(total, 32)
+    assert decode == 8
+    assert decode_collective_blocks(total, 128) == 32 and decode_collective_blocks(10, 128) == 5
+    assert decode_collective_blocks(total, None) == 76
+    # Decode on every SM: its spinners may sit in any prefill level.
+    for sms in (16, 40, 72, 136, total):
+        blocks = prefill_collective_blocks(sms, decode, [total])
+        assert blocks + decode <= sms and blocks == min(sms - decode, 128)
+    assert prefill_collective_blocks(8, decode, [total]) == 0
+    # A decode partition disjoint from the level (its complement) does not constrain it,
+    # but one that overlaps does.
+    assert prefill_collective_blocks(112, decode, [40, total], disjoint_from=40) == 104
+    assert prefill_collective_blocks(112, decode, [40, total]) == 32
+    assert feasible_prefill_levels([8, 16, 24, 72, 144], [], total, 32) == [16, 24, 72, 144]
+    assert feasible_prefill_levels([16, 40, 72], [], total, 128) == [40, 72]

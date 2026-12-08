@@ -24,7 +24,7 @@ except ImportError:
     _SymmetricMemory = MagicMock()
 
 from .barrier import symm_mem_sync
-from .kernel_config import SYMM_MEM_KERNEL_CONFIG
+from .kernel_config import SYMM_MEM_KERNEL_CONFIG, collective_block_limit
 from .multimem_asm import ld_128, st_128
 from .utils import are_tensors_nvls_eligible, get_flat_tid, sync_threads
 
@@ -255,7 +255,10 @@ def _kernel_launch_config(element_size: int, max_numel: int, world_size: int, **
     config = {k: kwargs.get(k, v) for k, v in _DEFAULT_KERNEL_CONFIG.items()}
     numel_per_thread = 128 // (element_size * 8)
     num_threads = triton.cdiv(max_numel // numel_per_thread, world_size)
-    num_blocks = min(triton.cdiv(num_threads, config["BLOCK_SIZE"]), config["max_num_blocks"])
+    num_blocks = min(
+        triton.cdiv(num_threads, config["BLOCK_SIZE"]),
+        collective_block_limit(config["max_num_blocks"], "tp"),
+    )
     SYMM_MEM_KERNEL_CONFIG.check_num_blocks(num_blocks)
     return numel_per_thread, num_blocks, config
 

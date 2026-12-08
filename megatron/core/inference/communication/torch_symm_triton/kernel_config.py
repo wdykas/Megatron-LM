@@ -23,6 +23,9 @@ rank, capped at max_num_blocks.
 """
 
 from dataclasses import dataclass
+from typing import Optional
+
+from megatron.core.inference.roles import RoleScopedMeta
 
 
 @dataclass(frozen=True)
@@ -55,3 +58,41 @@ class SymmMemKernelConfig:
 
 
 SYMM_MEM_KERNEL_CONFIG = SymmMemKernelConfig()
+
+
+class CollectiveGridLimit(metaclass=RoleScopedMeta):
+    """A further grid cap for the symmetric-memory collectives, per inference role.
+
+    Each block of these kernels spins until the block with its index on every peer GPU
+    arrives. When two co-resident roles (prefill and decode on one GPU) both have such a
+    kernel in flight, a role's spinning blocks can hold SM slots the other role's blocks
+    need: on one GPU decode blocks fill prefill's SMs while prefill's blocks wait for a
+    peer GPU, whose SMs are full of prefill blocks waiting for this one, and so on around
+    the GPUs. Capping each role's grid so that both roles' grids fit, one block per SM,
+    in the fewest SMs either role may be confined to rules that out: every spinning block
+    can always be resident (other blocks retire). Set by co-resident serving before CUDA
+    graph capture; None (no role, or not co-resident) leaves the config's cap.
+
+    `family_blocks` caps each family of collectives separately ("ep": the expert-parallel
+    all-gather-v / reduce-scatter-v and their ordered variant; "tp": the tensor-parallel
+    all-gather / reduce-scatter and the fused reduce-scatter + norm + all-gather), since
+    their messages differ; a family it doesn't name gets `max_blocks`. A role runs its
+    collectives on one stream, one at a time, so its spinning blocks never exceed the
+    largest of its caps.
+    """
+
+    max_blocks: Optional[int] = None
+    family_blocks: Optional[dict] = None
+    _role_scoped = ("max_blocks", "family_blocks")
+
+
+def collective_block_limit(requested: Optional[int] = None, family: Optional[str] = None) -> int:
+    """Grid cap for a symmetric-memory collective launch of `family` ("ep" or "tp"):
+    `requested` (default the config's max_num_blocks), lowered to this role's
+    `CollectiveGridLimit`."""
+    limit = SYMM_MEM_KERNEL_CONFIG.max_num_blocks if requested is None else requested
+    families = CollectiveGridLimit.family_blocks
+    role_limit = CollectiveGridLimit.max_blocks
+    if families is not None and family in families:
+        role_limit = families[family]
+    return limit if role_limit is None else min(limit, role_limit)

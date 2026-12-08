@@ -55,7 +55,15 @@ from megatron.core.inference.coresident.prefill_executor import (
     SmLevel,
     receive_engine_memory,
 )
-from megatron.core.inference.roles import set_inference_role
+from megatron.core.inference.communication.torch_symm_triton.kernel_config import (
+    SYMM_MEM_KERNEL_CONFIG,
+    CollectiveGridLimit,
+)
+from megatron.core.inference.coresident.collective_calibration import (
+    calibrate_decode_collective_blocks,
+    calibrate_decode_tp_collective_blocks,
+)
+from megatron.core.inference.roles import inference_role, set_inference_role
 from megatron.core.inference.shards import build_inference_pg_collection
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.cuda_graphs import CudaGraphManager
@@ -126,6 +134,70 @@ class _MetaFactories(TorchDispatchMode):
         return op(*args, **kwargs)
 
 
+# Decode collectives (all-gather-v, reduce-scatter-v) stride over a step's tokens, one
+# token per block per pass. Without a measurement (`feasible_prefill_levels`;
+# serving measures, see `calibrate_decode_collective_blocks`), decode keeps a block per
+# this many tokens of its largest step: at up to this many tokens per block (passes) the
+# pair's latency stays within ~7% of the full grid's (28 vs 30 us at 128 tokens per rank,
+# 32 blocks, docs of the decode-collectives benchmark); 8 blocks there doubled it.
+TOKENS_PER_DECODE_COLLECTIVE_BLOCK = 4
+
+
+def decode_collective_blocks(decode_sms: int, max_tokens: Optional[int]) -> int:
+    """Grid cap of decode's spinning collectives beside a prefill role.
+
+    Enough blocks for decode's largest step (`max_tokens` per rank, None for unknown) at
+    `TOKENS_PER_DECODE_COLLECTIVE_BLOCK` tokens each, but at most half of decode's fewest
+    SMs; prefill levels get what remains (`prefill_collective_blocks`). One cap serves
+    every decode graph set: ranks may replay different sets, and a collective's ranks must
+    launch the same grid.
+    """
+    limit = min(SYMM_MEM_KERNEL_CONFIG.max_num_blocks, max(1, decode_sms // 2))
+    if max_tokens is None:
+        return limit
+    return max(1, min(limit, -(-max_tokens // TOKENS_PER_DECODE_COLLECTIVE_BLOCK)))
+
+
+def prefill_collective_blocks(
+    prefill_sms: int, decode_blocks: int, decode_sms: Sequence[int], disjoint_from: int = 0
+) -> int:
+    """Grid cap of prefill's spinning collectives on a level of `prefill_sms` SMs, or 0 if
+    the level cannot run beside decode without risking a cross-role deadlock.
+
+    Every block of these collectives spins until its peers on the other GPUs arrive, so
+    the two roles' spinning blocks must always fit together; then none waits for a slot
+    held by the other role's spinners, and compute blocks retire. Counting one block per
+    SM (what any launchable block gets once an SM's other blocks retire): beside a decode
+    level of q SMs that overlaps this level, decode's `decode_blocks` spinners may sit in
+    this level's SMs and prefill's in decode's, so `P + decode_blocks <= min(p, q)`. The
+    decode level `disjoint_from` (the partition this level complements, 0 for none)
+    shares no SMs, so it only needs `P <= p`. `decode_sms` lists every decode level,
+    the whole GPU included.
+    """
+    blocks = prefill_sms
+    for decode_level in decode_sms:
+        if decode_level != disjoint_from:
+            blocks = min(blocks, min(prefill_sms, decode_level) - decode_blocks)
+    return max(0, min(blocks, SYMM_MEM_KERNEL_CONFIG.max_num_blocks))
+
+
+def feasible_prefill_levels(
+    prefill_sms: Sequence[int],
+    decode_sms: Sequence[int],
+    total_sms: int,
+    decode_max_tokens: Optional[int] = None,
+) -> list:
+    """The prefill levels (SM counts) that can run beside the decode levels without risking a
+    cross-role collective deadlock (see `prefill_collective_blocks`), for SM policies that
+    generate levels; `decode_max_tokens` is decode's largest step per rank (its max
+    requests), None for unknown."""
+    decode_levels = sorted(set(decode_sms) | {total_sms})
+    decode_blocks = decode_collective_blocks(decode_levels[0], decode_max_tokens)
+    return [
+        sms
+        for sms in prefill_sms
+        if prefill_collective_blocks(sms, decode_blocks, decode_levels) > 0
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -272,6 +344,8 @@ def _run_green_prefill(
             config.num_cuda_graphs = prefill_graphs
     arenas, ready = receive_engine_memory(channel)
     reserved = torch.cuda.memory_reserved()
+    # Each level's graphs capture its collective grid cap.
+    CollectiveGridLimit.max_blocks = levels[-1].collective_blocks
     torch.cuda.reset_peak_memory_stats()
     engine = build_dynamic_inference_engine(
         model=model,
@@ -295,6 +369,7 @@ def _run_green_prefill(
             break
         _use_stream(level.stream)
         engine.context.cuda_graph_set = level.graph_set
+        CollectiveGridLimit.max_blocks = level.collective_blocks
         reserved = torch.cuda.memory_reserved()
         torch.cuda.reset_peak_memory_stats()
         engine.create_cuda_graphs()
@@ -381,6 +456,44 @@ def build_green_engine(
     return model, config
 
 
+def _decode_collective_grids(
+    args, groups, max_tokens, decode_fewest_sms, prefill_fewest_sms, tolerance_us
+) -> dict:
+    """Grid caps of decode's spinning collectives, per family ("ep", "tp"; see
+    `CollectiveGridLimit`). Each family whose group spans ranks is measured at its own
+    messages for decode's largest step (`calibrate_decode_collective_blocks`,
+    `calibrate_decode_tp_collective_blocks`): the smallest grid within `tolerance_us` of the
+    most decode may have, which is no more blocks than its largest step's tokens and half
+    of its fewest SMs and, with `prefill_fewest_sms` (fixed prefill levels), one fewer than
+    the smallest level's SMs, so every level keeps room. Without a measurement the grid is
+    derived from the tokens (`decode_collective_blocks`). Generated levels pass None and are
+    filtered by the result instead. Decode runs one collective at a time, so its spinning
+    blocks never exceed the largest of the caps."""
+    ep, tp = groups.decode.ep, groups.decode.tp
+    if not max_tokens or not any(group is not None and group.size() > 1 for group in (ep, tp)):
+        return {"ep": decode_collective_blocks(decode_fewest_sms, max_tokens)}
+    limit = min(SYMM_MEM_KERNEL_CONFIG.max_num_blocks, max_tokens, max(1, decode_fewest_sms // 2))
+    if prefill_fewest_sms is not None:
+        limit = min(limit, max(1, prefill_fewest_sms - 1))
+    grids = {}
+    with inference_role("decode"):
+        if ep is not None and ep.size() > 1:
+            grids["ep"] = calibrate_decode_collective_blocks(
+                ep,
+                groups.engine_group,
+                max_tokens,
+                getattr(args, "moe_latent_size", None) or args.hidden_size,
+                args.moe_router_topk,
+                limit,
+                tolerance_us,
+            )
+        if tp is not None and tp.size() > 1:
+            grids["tp"] = calibrate_decode_tp_collective_blocks(
+                tp, groups.engine_group, max_tokens, args.hidden_size, limit, tolerance_us
+            )
+    return grids
+
+
 def serve_green(
     args: Namespace,
     layout: CoResidentLayout,
@@ -393,6 +506,7 @@ def serve_green(
     drain_time: float = 0.2,
     prefill_graphs: Optional[int] = None,
     prefill_whole_gpu: bool = False,
+    decode_collective_tolerance_us: float = 2.0,
 ) -> None:
     """Serve with the engine on this thread and the prefill executor on a worker thread.
 
@@ -411,17 +525,32 @@ def serve_green(
     many evenly spaced CUDA graph sizes. `serve_fn(args, model, config)` serves HTTP
     requests until the server stops. `switch_interval` sets the interpreter's thread
     switch interval, which bounds how long one thread's Python can delay the other's.
+    `decode_collective_tolerance_us` is how much slower than with the most blocks it may
+    have decode's spinning collectives may run with the fewest blocks, which leave prefill's
+    the most room (see `calibrate_decode_collective_blocks`).
     """
     _check_parallelism(args)
     if bool(decode_sms) == bool(prefill_sms):
         raise ValueError("Confine either decode (decode_sms) or prefill (prefill_sms)")
     # "auto": prefill levels from the device's SM count and partition granularity, those
-    # that fit in memory, with the whole GPU while no decode request runs.
+    # that can run beside decode and fit in memory, with the whole GPU while no decode
+    # request runs.
     fit_levels = prefill_sms == "auto"
     total = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    max_tokens = getattr(args, "inference_dynamic_batching_max_requests", None)
+    decode_blocks = None
     if fit_levels:
+        # Decode runs on every SM. Measure its collective grid first, then keep the levels
+        # with room for prefill's collectives beside that grid.
         total_sms, granularity = sm_granularity()
-        prefill_sms = halving_sm_counts(total_sms, granularity)
+        candidates = halving_sm_counts(total_sms, granularity)
+        decode_grids = _decode_collective_grids(
+            args, groups, max_tokens, total, None, decode_collective_tolerance_us
+        )
+        decode_blocks = max(decode_grids.values())
+        prefill_sms = [
+            sms for sms in candidates if prefill_collective_blocks(sms, decode_blocks, [total]) > 0
+        ]
         prefill_whole_gpu = True
     if switch_interval is not None:
         sys.setswitchinterval(switch_interval)
@@ -445,6 +574,33 @@ def serve_green(
         levels.append(SmLevel(total, whole_device_partition().stream))
     # The largest level captures the default graph set.
     levels[-1].graph_set = None
+    # Before either role captures CUDA graphs: the caps are part of the captured grids.
+    decode_levels = sorted(decode_partitions) + [total]
+    if decode_blocks is None:
+        decode_grids = _decode_collective_grids(
+            args,
+            groups,
+            max_tokens,
+            decode_levels[0],
+            min(level.sms for level in levels),
+            decode_collective_tolerance_us,
+        )
+        decode_blocks = max(decode_grids.values())
+    with inference_role("decode"):
+        CollectiveGridLimit.family_blocks = decode_grids
+        # Families without a cap of their own (e.g. ordered reductions) get the largest.
+        CollectiveGridLimit.max_blocks = decode_blocks
+    complements = {total - sms: sms for sms in decode_partitions}
+    for level in levels:
+        level.collective_blocks = prefill_collective_blocks(
+            level.sms, decode_blocks, decode_levels, complements.get(level.sms, 0)
+        )
+    infeasible = [level.sms for level in levels if level.collective_blocks == 0]
+    if infeasible:
+        raise ValueError(
+            f"Prefill levels of {infeasible} SMs leave no room for prefill's collectives beside "
+            f"decode's {decode_blocks} blocks; drop them (see feasible_prefill_levels)"
+        )
     if (
         InferenceGroupedGemmBackend.from_config(args.inference_grouped_gemm_backend)
         == InferenceGroupedGemmBackend.TRTLLM_BF16_ROUTED
@@ -453,6 +609,8 @@ def serve_green(
     print(
         f"green rank={layout.gpu}: decode SMs {sorted(decode_partitions) + [total]}, "
         f"prefill SMs {[level.sms for level in levels]}, "
+        f"collective blocks decode {decode_grids}, prefill "
+        f"{[level.collective_blocks for level in levels]}, "
         f"switch interval {sys.getswitchinterval() * 1e6:.0f} us",
         flush=True,
     )

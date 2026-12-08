@@ -118,6 +118,16 @@ def policy_parser():
         "holds them.",
     )
     parser.add_argument(
+        "--coresident-decode-collective-tolerance-us",
+        type=float,
+        default=2.0,
+        metavar="US",
+        help="Decode's spinning collectives keep the fewest blocks (leaving the rest to "
+        "prefill's) whose all-gather + reduce-scatter at decode's largest step is at most US "
+        "microseconds slower than with the most blocks decode may have, as measured at "
+        "startup (default 2).",
+    )
+    parser.add_argument(
         "--coresident-switch-interval-us",
         type=float,
         default=200.0,
@@ -188,6 +198,7 @@ def main():
         drain_time=policy.coresident_prefill_drain_ms * 1e-3,
         prefill_graphs=policy.coresident_prefill_cuda_graphs,
         prefill_whole_gpu=policy.coresident_prefill_whole_gpu,
+        decode_collective_tolerance_us=policy.coresident_decode_collective_tolerance_us,
     )
 
 

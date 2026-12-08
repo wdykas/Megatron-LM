@@ -40,6 +40,7 @@ except ImportError:
 from megatron.core.inference.communication.torch_symm_triton.barrier import symm_mem_sync
 from megatron.core.inference.communication.torch_symm_triton.kernel_config import (
     SYMM_MEM_KERNEL_CONFIG,
+    collective_block_limit,
 )
 from megatron.core.inference.communication.torch_symm_triton.utils import sync_threads
 
@@ -261,7 +262,7 @@ def _pull_launch_config(n: int, element_size: int) -> Tuple[int, int, int]:
     per_thread = 1 if n <= SYMM_MEM_KERNEL_CONFIG.max_num_blocks * 512 * vec else 2
     block = num_warps * 32 * vec * per_thread
     # The grid must be identical on every rank and fit the signal pad (kernel_config.py).
-    num_blocks = max(1, min(triton.cdiv(n, block), SYMM_MEM_KERNEL_CONFIG.max_num_blocks))
+    num_blocks = max(1, min(triton.cdiv(n, block), collective_block_limit()))
     return block, num_warps, num_blocks
 
 
