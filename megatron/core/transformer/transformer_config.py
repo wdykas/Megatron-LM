@@ -1679,7 +1679,9 @@ class TransformerConfig(ModelParallelConfig):
     inference_disable_triton_nvls_kernels: bool = False
     """ If true, disables the use of Triton NVLS kernels during inference. """
 
-    inference_grouped_gemm_backend: Literal['flashinfer', 'torch', 'vllm'] = "vllm"
+    inference_grouped_gemm_backend: Literal['flashinfer', 'torch', 'vllm', 'trtllm_bf16_routed'] = (
+        "vllm"
+    )
     """Specifies the backend to use for grouped GEMM operations during inference.
     Options:
     - 'flashinfer': Uses FlashInfer cutlass_fused_moe for BF16 and tanh-clamped
@@ -1692,6 +1694,12 @@ class TransformerConfig(ModelParallelConfig):
     - 'vllm': Uses vLLM's Triton fused MoE kernel for BF16. Avoids physical token
       permutation via indirect addressing. MXFP8 expert layers use MCore's scaled
       grouped-GEMM path, allowing per-layer mixed BF16/MXFP8 policies.
+    - 'trtllm_bf16_routed': FlashInfer's TRT-LLM routed MoE kernels, BF16 or (with
+      fp8_recipe='mxfp8', non-gated squared-ReLU experts) MXFP8 experts. Converts the expert
+      weights to TRT-LLM's layout (BF16: BlockMajorK; MXFP8: Major-K with interleaved block
+      scales) and frees the canonical copy, so the layer cannot train or refit. Under the
+      'nvls' dispatcher the context runs an EP consensus every step so the kernel only
+      processes a host-known bound on the gathered rows.
     """
 
     moe_training_matches_inference: bool = False
@@ -2630,17 +2638,22 @@ class TransformerConfig(ModelParallelConfig):
                     )
 
             # Gated linear units (SwiGLU/GeGLU) are supported by the torch and vLLM
-            # grouped-GEMM backends, and SwiGLU by FlashInfer per-token NVFP4.
+            # grouped-GEMM backends, the TRT-LLM routed backend, and SwiGLU by FlashInfer
+            # per-token NVFP4.
             if (
                 self.gated_linear_unit
                 and self.inference_grouped_gemm_backend
-                not in (InferenceGroupedGemmBackend.TORCH, InferenceGroupedGemmBackend.VLLM)
+                not in (
+                    InferenceGroupedGemmBackend.TORCH,
+                    InferenceGroupedGemmBackend.VLLM,
+                    InferenceGroupedGemmBackend.TRTLLM_BF16_ROUTED,
+                )
                 and self.inference_moe_nvfp4_recipe is None
             ):
                 raise ValueError(
                     "--transformer-impl='inference_optimized' supports gated linear units "
-                    "(SwiGLU/GeGLU) only with --inference-grouped-gemm-backend torch or vllm, "
-                    "or with inference_moe_nvfp4_recipe, "
+                    "(SwiGLU/GeGLU) only with --inference-grouped-gemm-backend torch, vllm or "
+                    "trtllm_bf16_routed, or with inference_moe_nvfp4_recipe, "
                     f"got '{self.inference_grouped_gemm_backend}'."
                 )
 
@@ -2696,6 +2709,31 @@ class TransformerConfig(ModelParallelConfig):
                         "fp8_param must be enabled when using "
                         "--transformer-impl='inference_optimized' with --fp8-recipe='mxfp8'. "
                         "Please set --fp8-param-gather."
+                    )
+
+            if (
+                self.inference_grouped_gemm_backend
+                == InferenceGroupedGemmBackend.TRTLLM_BF16_ROUTED
+            ):
+                # Its per-step MoE row bounds and expert offsets are sized over the EP group
+                # only; the NVLS dispatcher gathers over expert TP x EP.
+                if self.expert_tensor_parallel_size != 1:
+                    raise ValueError(
+                        "inference_grouped_gemm_backend='trtllm_bf16_routed' does not support "
+                        "expert tensor parallelism; set expert_tensor_parallel_size=1."
+                    )
+                if self.activation_func_tanh_clamp_scale is not None:
+                    raise ValueError(
+                        "inference_grouped_gemm_backend='trtllm_bf16_routed' does not support "
+                        "activation_func_tanh_clamp_scale; select 'flashinfer', 'torch' or "
+                        "'vllm'."
+                    )
+                if mxfp8_enabled and (
+                    self.gated_linear_unit or self.activation_func != squared_relu
+                ):
+                    raise ValueError(
+                        "inference_grouped_gemm_backend='trtllm_bf16_routed' with MXFP8 experts "
+                        "supports only non-gated squared-ReLU experts."
                     )
 
             if self.inference_flashinfer_mxfp8_token_capacity is not None:
