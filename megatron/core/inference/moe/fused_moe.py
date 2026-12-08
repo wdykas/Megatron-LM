@@ -154,7 +154,79 @@ def _rows_in_topk_order(
     return torch.where((pos >= 0).unsqueeze(1), picked, torch.zeros_like(picked))
 
 
+# Expert-grouped rows one eager MoE call may hold: an eager step can carry far more tokens
+# than any CUDA graph, and each of its expert-grouped buffers is sized for every token
+# routed to this rank (max_tokens * topk rows). Larger calls run in token chunks.
+_MAX_EAGER_EXPERT_ROWS = 1 << 18
+
+
 def mcore_fused_moe(
+    hidden_states: torch.Tensor,
+    probs: torch.Tensor,
+    fc1_weight,
+    fc2_weight,
+    activation_type: ActivationType,
+    num_local_experts: int,
+    local_expert_start: int,
+    valid_tokens: torch.Tensor,
+    routing_map: torch.Tensor,
+    disable_fused_quant_kernels: bool = False,
+    out: torch.Tensor = None,
+    activation_clamp_scale: Optional[float] = None,
+    batch_invariant_kwargs: Optional[EPInvariantCombineArgs] = None,
+) -> torch.Tensor:
+    """Fused MoE: permute -> pad -> FC1 -> activation -> FC2 -> unpermute.
+
+    See ``_fused_moe_rows`` for the arguments. Outside CUDA graph capture, inputs whose
+    expert-grouped buffers would exceed ``_MAX_EAGER_EXPERT_ROWS`` rows are computed in
+    consecutive token chunks; each token's output does not depend on the others.
+    """
+    max_tokens, topk = routing_map.shape
+    chunk = max(1, _MAX_EAGER_EXPERT_ROWS // min(topk, num_local_experts))
+    if (
+        max_tokens <= chunk
+        or batch_invariant_kwargs is not None
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return _fused_moe_rows(
+            hidden_states,
+            probs,
+            fc1_weight,
+            fc2_weight,
+            activation_type,
+            num_local_experts,
+            local_expert_start,
+            valid_tokens,
+            routing_map,
+            disable_fused_quant_kernels,
+            out,
+            activation_clamp_scale,
+            batch_invariant_kwargs,
+        )
+    if out is None:
+        out = torch.empty(
+            max_tokens, hidden_states.shape[1], dtype=torch.float32, device=hidden_states.device
+        )
+    for start in range(0, max_tokens, chunk):
+        end = min(start + chunk, max_tokens)
+        _fused_moe_rows(
+            hidden_states[start:end],
+            probs[start:end],
+            fc1_weight,
+            fc2_weight,
+            activation_type,
+            num_local_experts,
+            local_expert_start,
+            (valid_tokens - start).clamp(0, end - start),
+            routing_map[start:end],
+            disable_fused_quant_kernels,
+            out[start:end],
+            activation_clamp_scale,
+        )
+    return out
+
+
+def _fused_moe_rows(
     hidden_states: torch.Tensor,
     probs: torch.Tensor,
     fc1_weight,

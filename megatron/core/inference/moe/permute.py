@@ -46,6 +46,21 @@ def _get_num_sms(device: torch.device) -> int:
     return _NUM_SMS
 
 
+# Resident CTAs per SM of the default 4-warp CTAs when only the 64-warp limit applies.
+_ROW_KERNEL_CTAS_PER_SM = 16
+
+
+def row_kernel_grid(rows: int, device: torch.device) -> int:
+    """Grid of a fixed-grid kernel that strides over up to `rows` rows: one full wave of
+    resident 4-warp CTAs, at most one per row.
+
+    The rows actually used are known only on device, so the grid is fixed at the buffer
+    height. A full wave keeps as many rows in flight as the GPU can hold; a smaller grid
+    makes each CTA walk its rows one after another.
+    """
+    return max(1, min(rows, _get_num_sms(device) * _ROW_KERNEL_CTAS_PER_SM))
+
+
 def _ceil_div(a, b):
     return (a + b - 1) // b
 
@@ -418,7 +433,7 @@ def permute_tokens(
     init_permutation_map(permutation_map, inclusive_expert_offsets[-1:])
     BLOCK_H = min(triton.next_power_of_2(hidden_dim), 1024)
     max_pairs = max_tokens * topk
-    NUM_BLOCKS = min(max_pairs, 512)
+    NUM_BLOCKS = row_kernel_grid(max_pairs, routing_map.device)
     # The inverse-map pointer is unused when HAS_INVERSE=False. Reuse an existing
     # int32 device tensor instead of allocating a dummy buffer for that kernel variant.
     inverse_map_ptr = (
@@ -444,7 +459,7 @@ def permute_tokens(
         HAS_INVERSE=batch_invariant_inverse_map is not None,
     )
     if zero_padding:
-        zero_blocks = min(output_size, 512)
+        zero_blocks = row_kernel_grid(output_size, permutation_map.device)
         _zero_permutation_padding_kernel[(zero_blocks,)](
             permuted_hidden,
             permutation_map,
@@ -484,12 +499,11 @@ def _zero_output_rows_kernel(
     if pid >= valid_tokens:
         return
     zero = tl.zeros([BLOCK_H], dtype=tl.float32)
-    for row in tl.range(pid, num_tokens, NUM_BLOCKS):
-        if row < valid_tokens:
-            for h in tl.range(0, hidden_dim, BLOCK_H):
-                o = h + tl.arange(0, BLOCK_H)
-                m = o < hidden_dim
-                tl.store(output_ptr + row.to(tl.int64) * hidden_dim + o, zero, mask=m)
+    for row in tl.range(pid, tl.minimum(valid_tokens, num_tokens), NUM_BLOCKS):
+        for h in tl.range(0, hidden_dim, BLOCK_H):
+            o = h + tl.arange(0, BLOCK_H)
+            m = o < hidden_dim
+            tl.store(output_ptr + row.to(tl.int64) * hidden_dim + o, zero, mask=m)
 
 
 @triton.jit
@@ -515,24 +529,21 @@ def _unpermute_tokens_kernel(
     n_used = tl.load(n_used_ptr)
     if pid >= n_used:
         return
-    for row in tl.range(pid, max_rows, NUM_BLOCKS):
-        if row < n_used:
-            source_idx = tl.load(src_idx_ptr + row)
-            # Skip alignment-padding rows within the used range
-            if source_idx >= 0:
-                prob = tl.load(probs_ptr + row)  # fp32
-                for h in tl.range(0, hidden_dim, BLOCK_H):
-                    offsets = h + tl.arange(0, BLOCK_H)
-                    m = offsets < hidden_dim
-                    # Upcast bf16 expert output to fp32 before multiply + accumulate
-                    v = tl.load(
-                        expert_out_ptr + row.to(tl.int64) * hidden_dim + offsets, mask=m
-                    ).to(tl.float32)
-                    tl.atomic_add(
-                        output_ptr + source_idx.to(tl.int64) * hidden_dim + offsets,
-                        v * prob,
-                        mask=m,
-                    )
+    for row in tl.range(pid, tl.minimum(n_used, max_rows), NUM_BLOCKS):
+        source_idx = tl.load(src_idx_ptr + row)
+        # Skip alignment-padding rows within the used range
+        if source_idx >= 0:
+            prob = tl.load(probs_ptr + row)  # fp32
+            for h in tl.range(0, hidden_dim, BLOCK_H):
+                offsets = h + tl.arange(0, BLOCK_H)
+                m = offsets < hidden_dim
+                # Upcast bf16 expert output to fp32 before multiply + accumulate
+                v = tl.load(expert_out_ptr + row.to(tl.int64) * hidden_dim + offsets, mask=m).to(
+                    tl.float32
+                )
+                tl.atomic_add(
+                    output_ptr + source_idx.to(tl.int64) * hidden_dim + offsets, v * prob, mask=m
+                )
 
 
 def unpermute_tokens(
@@ -593,11 +604,11 @@ def unpermute_tokens(
     BLOCK_H = min(triton.next_power_of_2(hidden_dim), 1024)
     if out is None:
         out = torch.empty(num_tokens, hidden_dim, dtype=torch.float32, device=expert_output.device)
-    NUM_BLOCKS_ZERO = min(num_tokens, 512)
+    NUM_BLOCKS_ZERO = row_kernel_grid(num_tokens, expert_output.device)
     _zero_output_rows_kernel[(NUM_BLOCKS_ZERO,)](
         out, valid_tokens, hidden_dim, num_tokens, BLOCK_H=BLOCK_H, NUM_BLOCKS=NUM_BLOCKS_ZERO
     )
-    NUM_BLOCKS = min(output_size, 512)
+    NUM_BLOCKS = row_kernel_grid(output_size, expert_output.device)
     _unpermute_tokens_kernel[(NUM_BLOCKS,)](
         expert_output,
         permuted_probs,
@@ -794,7 +805,7 @@ def permute_and_quantize_mxfp8(
     BLOCK_K = triton.next_power_of_2(K)
     BLOCK_GROUPS = BLOCK_K // MXFP8_BLOCK_SIZE
     max_pairs = max_tokens * topk
-    NUM_BLOCKS = min(max_pairs, 512)
+    NUM_BLOCKS = row_kernel_grid(max_pairs, routing_map.device)
     inverse_map_ptr = (
         batch_invariant_inverse_map if batch_invariant_inverse_map is not None else permutation_map
     )
@@ -823,7 +834,7 @@ def permute_and_quantize_mxfp8(
     )
     if zero_padding:
         # MXFP8 zero is the all-zero byte; padding rows keep their zero scales.
-        zero_blocks = min(output_size, 512)
+        zero_blocks = row_kernel_grid(output_size, permutation_map.device)
         _zero_permutation_padding_kernel[(zero_blocks,)](
             out_fp8.view(torch.uint8),
             permutation_map,
