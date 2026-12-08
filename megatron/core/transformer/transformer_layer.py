@@ -38,6 +38,7 @@ from megatron.core.transformer.module import (
     estimate_layer_flops,
 )
 from megatron.core.transformer.moe.router_replay import ChunkedRouterReplay
+from megatron.core.transformer.prenormalized_input import skips_norm
 from megatron.core.transformer.residual_connection import (
     ResidualBranchOutput,
     ResidualConnection,
@@ -1098,6 +1099,9 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 input_layernorm_output = self.input_layernorm_checkpoint.checkpoint(
                     apply_module(self.input_layernorm), hidden_states
                 )
+        elif skips_norm(self.input_layernorm):
+            # The residual read already applied this norm (prenormalized_input).
+            input_layernorm_output = hidden_states
         else:
             with self.attn_norm_manager as hidden_states:
                 input_layernorm_output = apply_module(self.input_layernorm)(hidden_states)
@@ -1293,6 +1297,9 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 pre_mlp_layernorm_output = self.pre_mlp_norm_checkpoint.checkpoint(
                     apply_module(self.pre_mlp_layernorm), hidden_states
                 )
+        elif skips_norm(self.pre_mlp_layernorm):
+            # The residual read already applied this norm (prenormalized_input).
+            pre_mlp_layernorm_output = hidden_states
         else:
             with self.mlp_norm_manager as hidden_states:
                 pre_mlp_layernorm_output = apply_module(self.pre_mlp_layernorm)(hidden_states)

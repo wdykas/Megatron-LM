@@ -906,6 +906,119 @@ def streamwise_sigmoid_read(
     return streamwise_read(hidden_states, read_factors, output_dtype=resolved_output_dtype)
 
 
+if HAVE_STREAMWISE_TRITON:
+
+    @triton.jit
+    def _streamwise_read_rmsnorm_fwd_kernel(  # pragma: no cover
+        X,  # noqa: ANN001
+        READ_LOGITS,  # noqa: ANN001
+        NORM_WEIGHT,  # noqa: ANN001
+        OUT,  # noqa: ANN001
+        eps,  # noqa: ANN001
+        STREAM_WIDTH: tl.constexpr,
+        NUM_STREAMS: tl.constexpr,
+        BLOCK_WIDTH: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
+    ) -> None:
+        """One row: the streamwise read, rounded to the output dtype as the plain read stores
+        it, then RMS-normalized and scaled, all from registers."""
+        if USE_PDL:
+            gdc_wait()
+
+        row = tl.program_id(0).to(tl.int64)
+        cols = tl.arange(0, BLOCK_WIDTH)
+        mask = cols < STREAM_WIDTH
+        read = tl.zeros((BLOCK_WIDTH,), tl.float32)
+        for stream in tl.static_range(0, NUM_STREAMS):
+            value = tl.load(
+                X + row * (NUM_STREAMS * STREAM_WIDTH) + stream * STREAM_WIDTH + cols,
+                mask=mask,
+                other=0.0,
+            )
+            factor = tl.sigmoid(tl.load(READ_LOGITS + stream).to(tl.float32))
+            read += factor * value.to(tl.float32)
+        read = read.to(OUT.dtype.element_ty).to(tl.float32)
+        rstd = 1.0 / tl.sqrt(tl.sum(read * read) / STREAM_WIDTH + eps)
+        weight = tl.load(NORM_WEIGHT + cols, mask=mask, other=0.0).to(tl.float32)
+        tl.store(
+            OUT + row * STREAM_WIDTH + cols,
+            (read * rstd * weight).to(OUT.dtype.element_ty),
+            mask=mask,
+        )
+
+
+# Widest branch the fused read + RMSNorm keeps in one program's registers.
+_STREAMWISE_READ_RMSNORM_MAX_WIDTH = 8192
+
+
+def streamwise_sigmoid_read_rmsnorm(
+    hidden_states: Tensor,
+    read_logits: Tensor,
+    num_streams: int,
+    norm_weight: Tensor,
+    eps: float,
+    *,
+    output_dtype: torch.dtype,
+) -> Tensor:
+    """Inference forward of ``rmsnorm(streamwise_sigmoid_read(...)) * norm_weight``.
+
+    The read is rounded to ``output_dtype`` before the norm, as the separate read stores it.
+    Eligible inputs run one Triton kernel; others read and normalize separately.
+
+    Args:
+        hidden_states: Full-width residual stream to read.
+        read_logits: Padded vector containing the active stream-controller logits.
+        num_streams: Number of contiguous residual streams.
+        norm_weight: RMSNorm scale of the branch width.
+        eps: RMSNorm epsilon.
+        output_dtype: dtype of the read and of the normalized result.
+    """
+
+    stream_width = _validate_raw_read_inputs(hidden_states, read_logits, num_streams)
+    if norm_weight.shape != (stream_width,):
+        raise ValueError(
+            f"norm_weight must have shape ({stream_width},), got {tuple(norm_weight.shape)}."
+        )
+    if (
+        _streamwise_inference_forward(hidden_states, read_logits)
+        and stream_width <= _STREAMWISE_READ_RMSNORM_MAX_WIDTH
+        and norm_weight.is_cuda
+        and norm_weight.is_contiguous()
+        and _can_use_streamwise_triton(
+            hidden_states,
+            read_logits,
+            num_streams,
+            stream_width,
+            output_dtype=output_dtype,
+            enforce_training_limits=False,
+        )
+    ):
+        hidden_flat, leading = _flatten_leading(hidden_states)
+        output = torch.empty(
+            (hidden_flat.shape[0], stream_width), device=hidden_flat.device, dtype=output_dtype
+        )
+        if hidden_flat.shape[0]:
+            _streamwise_read_rmsnorm_fwd_kernel[(hidden_flat.shape[0],)](
+                hidden_flat,
+                read_logits,
+                norm_weight,
+                output,
+                eps,
+                stream_width,
+                num_streams,
+                triton.next_power_of_2(stream_width),
+                num_warps=8,
+                **pdl_kwargs(),
+            )
+        return _unflatten_leading(output, leading)
+
+    read = streamwise_sigmoid_read(
+        hidden_states, read_logits, num_streams, output_dtype=output_dtype
+    ).float()
+    normalized = read * torch.rsqrt(read.square().mean(-1, keepdim=True) + eps)
+    return (normalized * norm_weight.float()).to(output_dtype)
+
+
 def streamwise_sigmoid_writeback(
     residual_stream: Tensor,
     branch_update: Tensor,

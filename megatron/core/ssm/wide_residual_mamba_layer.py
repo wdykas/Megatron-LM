@@ -9,6 +9,7 @@ from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.mamba_layer import MambaLayer, MambaLayerSubmodules
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.prenormalized_input import pair_read_with_rmsnorm, skips_norm
 from megatron.core.transformer.residual_connection import (
     ResidualBranchInput,
     ResidualConnectionState,
@@ -83,6 +84,14 @@ class WideResidualMambaLayer(MambaLayer):
                 f"hidden_size={self.config.hidden_size}, got "
                 f"{self.residual_read.branch_hidden_size}."
             )
+        # In inference the read can apply the mixer's input RMSNorm: the layer's own norm, or
+        # the norm of a fused norm + input projection when the layer has none.
+        if isinstance(self.norm, IdentityOp):
+            input_norm_owner = getattr(self.mixer, "in_proj", None)
+        else:
+            input_norm_owner = self.norm
+        if input_norm_owner is not None:
+            pair_read_with_rmsnorm(self.residual_read, input_norm_owner, self.config)
 
     def sharded_state_dict(
         self, prefix: str = "", sharded_offsets: tuple = (), metadata: dict | None = None
@@ -117,7 +126,7 @@ class WideResidualMambaLayer(MambaLayer):
         hidden_states = hidden_states.to(dtype=self.config.params_dtype)
         if recompute_context is not None and not isinstance(self.norm, IdentityOp):
             hidden_states = recompute_context.checkpoint(apply_module(self.norm), hidden_states)
-        else:
+        elif not skips_norm(self.norm):
             hidden_states = apply_module(self.norm)(hidden_states)
         return ResidualBranchInput(hidden_states, connection_state), recompute_context
 

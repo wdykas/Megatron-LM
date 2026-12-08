@@ -107,6 +107,10 @@ except ImportError:
     get_mla_metadata = None
     HAVE_FMLA = False
 
+from megatron.core.inference.paged_decode_attention import (
+    paged_decode_attention,
+    supports_paged_decode,
+)
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 
 try:
@@ -1434,6 +1438,19 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                         flash_attn_args["return_softmax_lse"] = True
                     if use_fa3:
                         kvcache_ret = flash_attn3_with_kvcache(**flash_attn_args)
+                    elif (
+                        not self.batch_invariant_mode
+                        and decode_softcap is None
+                        and not need_lse
+                        and window_size == (-1, -1)
+                        and supports_paged_decode(q, k)
+                    ):
+                        # FA2's split-KV decode sizes its splits from the page table's
+                        # width (the maximum sequence length), so short or few requests
+                        # leave most of the GPU idle; this kernel splits by cached tokens.
+                        kvcache_ret = paged_decode_attention(
+                            q, k, v, block_table, seqlens_k, softmax_scale
+                        )
                     else:
                         assert (
                             not self.batch_invariant_mode

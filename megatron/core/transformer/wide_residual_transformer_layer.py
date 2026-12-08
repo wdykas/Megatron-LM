@@ -7,6 +7,9 @@ from typing import Optional
 
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.mlp import MLP
+from megatron.core.transformer.prenormalized_input import pair_read_with_rmsnorm
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer, TransformerLayerSubmodules
 from megatron.core.transformer.wide_residual import (
@@ -116,6 +119,22 @@ class WideResidualTransformerLayer(TransformerLayer):
                     f"hidden_size={self.config.hidden_size}, got "
                     f"{connection.branch_hidden_size}."
                 )
+
+        # In inference each read can apply its branch's input RMSNorm: the layer's norm, or the
+        # fused norm + first projection of a self-attention or dense MLP without one.
+        # Imported here: attention imports the inference stack, which imports this package.
+        from megatron.core.transformer.attention import SelfAttention
+
+        if self.residual_read_self_attn is not None:
+            owner = self.input_layernorm
+            if isinstance(owner, IdentityOp) and type(self.self_attention) is SelfAttention:
+                owner = self.self_attention.linear_qkv
+            pair_read_with_rmsnorm(self.residual_read_self_attn, owner, config)
+        if self.residual_read_mlp is not None:
+            owner = self.pre_mlp_layernorm
+            if isinstance(owner, IdentityOp) and type(self.mlp) is MLP:
+                owner = self.mlp.linear_fc1
+            pair_read_with_rmsnorm(self.residual_read_mlp, owner, config)
 
     def sharded_state_dict(
         self, prefix: str = "", sharded_offsets: tuple = (), metadata: Optional[dict] = None

@@ -34,6 +34,7 @@ from megatron.core.transformer.moe.experts import InferenceGroupedMLP
 from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig
 from megatron.core.transformer.moe.shared_experts import set_tensor_grad_fn_sequence_sr
 from megatron.core.transformer.moe.token_dispatcher_inference import NVLSAllGatherVDispatcher
+from megatron.core.transformer.prenormalized_input import pair_read_with_rmsnorm, skips_norm
 from megatron.core.transformer.residual_recompute import ResidualStreamRecomputeContext
 from megatron.core.transformer.spec_utils import build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -239,6 +240,11 @@ class ShortcutMoEBlock(MegatronModule):
             else IdentityOp()
         )
         self.route_ready_event = torch.cuda.Event() if self.overlap_mode else None
+        if self.shortcut_residual_read is not None:
+            # The shortcut read feeds only this norm.
+            pair_read_with_rmsnorm(
+                self.shortcut_residual_read, self.shortcut_pre_mlp_layernorm, self.config
+            )
 
     def setup_inference_overlap(self) -> None:
         """Create synchronization state and check stream ownership before graph capture.
@@ -291,6 +297,9 @@ class ShortcutMoEBlock(MegatronModule):
             shortcut_input = self.shortcut_pre_mlp_layernorm_checkpoint.checkpoint(
                 apply_module(self.shortcut_pre_mlp_layernorm), shortcut_hidden
             )
+        elif skips_norm(self.shortcut_pre_mlp_layernorm):
+            # The shortcut read already applied this norm (prenormalized_input).
+            shortcut_input = shortcut_hidden
         else:
             shortcut_input = apply_module(self.shortcut_pre_mlp_layernorm)(shortcut_hidden)
         if recompute_context is not None and self.config.fine_grained_activation_offloading:

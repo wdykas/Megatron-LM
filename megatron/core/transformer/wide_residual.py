@@ -14,6 +14,7 @@ from torch import Tensor, nn
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.prenormalized_input import paired_rmsnorm
 from megatron.core.transformer.residual_connection import (
     ResidualBranchOutput,
     ResidualConnection,
@@ -23,11 +24,38 @@ from megatron.core.transformer.residual_connection import (
 from megatron.core.transformer.residual_recompute import ResidualStreamRecomputeContext
 from megatron.core.transformer.streamwise_residual_ops import (
     streamwise_sigmoid_read,
+    streamwise_sigmoid_read_rmsnorm,
     streamwise_sigmoid_writeback,
 )
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 _MIN_CONTROLLER_NUMEL = 128
+
+
+def _read_branch_input(
+    reader: nn.Module,
+    config: TransformerConfig,
+    hidden_states: Tensor,
+    read_logits: Tensor,
+    num_streams: int,
+    output_dtype: torch.dtype | None,
+) -> Tensor:
+    """The reader's branch input, normalized by its paired RMSNorm while the pair is fused
+    (see ``megatron.core.transformer.prenormalized_input``)."""
+    norm = paired_rmsnorm(reader, config)
+    if norm is None:
+        return streamwise_sigmoid_read(
+            hidden_states, read_logits, num_streams, output_dtype=output_dtype
+        )
+    weight, eps = norm
+    return streamwise_sigmoid_read_rmsnorm(
+        hidden_states,
+        read_logits,
+        num_streams,
+        weight,
+        eps,
+        output_dtype=output_dtype if output_dtype is not None else hidden_states.dtype,
+    )
 
 
 def _make_padded_vector(values: Tensor) -> nn.Parameter:
@@ -169,6 +197,7 @@ class StreamwiseSigmoidWideResidualRead(nn.Module):
         self.branch_hidden_size = config.hidden_size
         self.branch_input_dtype = config.params_dtype
         self.read_map = StreamwiseSigmoidMap(config, map_kind="read")
+        self.config = config
 
     def forward(self, hidden_states: Tensor) -> Tensor:
         """Read in branch precision; the operator fixes the output shape and dtype."""
@@ -178,11 +207,13 @@ class StreamwiseSigmoidWideResidualRead(nn.Module):
                 "StreamwiseSigmoidWideResidualRead expected residual-stream hidden size "
                 f"{self.residual_stream_hidden_size}, got {hidden_states.shape[-1]}."
             )
-        return streamwise_sigmoid_read(
+        return _read_branch_input(
+            self,
+            self.config,
             hidden_states,
             self.read_map(return_logits=True),
             self.num_streams,
-            output_dtype=self.branch_input_dtype,
+            self.branch_input_dtype,
         )
 
 
@@ -218,6 +249,7 @@ class StreamwiseSigmoidWideResidualConnection(ResidualConnection):
         self.layer_number = layer_number
         self.branch_name = branch_name
         self.num_streams = wr.num_streams
+        self.config = config
         if operation == "read":
             self.read_map = StreamwiseSigmoidMap(config, map_kind="read")
         else:
@@ -252,11 +284,13 @@ class StreamwiseSigmoidWideResidualConnection(ResidualConnection):
     ) -> Tensor:
         """Compute the branch input for eager execution and checkpoint replay."""
 
-        return streamwise_sigmoid_read(
+        return _read_branch_input(
+            self,
+            self.config,
             hidden_states,
             self.read_map(return_logits=True),
             self.num_streams,
-            output_dtype=branch_input_dtype,
+            branch_input_dtype,
         )
 
     def _eager_write(
