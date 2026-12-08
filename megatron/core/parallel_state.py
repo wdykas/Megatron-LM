@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence
 import numpy as np
 import torch
 
+from megatron.core.inference.roles import get_inference_role
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 
 from .tensor_parallel.gtp_parallel_layout import GTPParallelLayout
@@ -195,6 +196,9 @@ _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP = None
 
 # Memory buffers to avoid dynamic memory allocation
 _GLOBAL_MEMORY_BUFFER = None
+# The buffers of each inference role (see megatron.core.inference.roles), whose forwards
+# may run concurrently with the other roles' in one process.
+_ROLE_MEMORY_BUFFERS = {}
 
 
 # Member groups recorded by create_group, in creation order, for timeout updates
@@ -3123,15 +3127,22 @@ def _set_global_memory_buffer():
 
 
 def get_global_memory_buffer():
-    """Return the global GlobalMemoryBuffer object"""
+    """Return the global GlobalMemoryBuffer object, or the calling inference role's."""
     assert _GLOBAL_MEMORY_BUFFER is not None, "global memory buffer is not initialized"
-    return _GLOBAL_MEMORY_BUFFER
+    role = get_inference_role()
+    if role is None:
+        return _GLOBAL_MEMORY_BUFFER
+    buffer = _ROLE_MEMORY_BUFFERS.get(role)
+    if buffer is None:
+        buffer = _ROLE_MEMORY_BUFFERS[role] = GlobalMemoryBuffer()
+    return buffer
 
 
 def destroy_global_memory_buffer():
     """Sets the global memory buffer to None"""
     global _GLOBAL_MEMORY_BUFFER
     _GLOBAL_MEMORY_BUFFER = None
+    _ROLE_MEMORY_BUFFERS.clear()
 
 
 def get_all_ranks():
@@ -3323,6 +3334,7 @@ def destroy_model_parallel() -> None:
 
     global _GLOBAL_MEMORY_BUFFER
     _GLOBAL_MEMORY_BUFFER = None
+    _ROLE_MEMORY_BUFFERS.clear()
 
     global _DATA_PARALLEL_GROUP_GLOO
     _DATA_PARALLEL_GROUP_GLOO = None

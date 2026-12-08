@@ -24,6 +24,8 @@ from torch.utils._pytree import tree_flatten as tree_flatten_pyt
 from torch.utils._pytree import tree_map as tree_map_pyt
 
 from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
+from megatron.core.inference.roles import RoleScopedMeta
+from megatron.core.inference.sm_count import matmul_sm_target
 from megatron.core.num_microbatches_calculator import get_num_microbatches
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.parallel_state import TeardownStage, register_model_parallel_teardown
@@ -620,10 +622,13 @@ def _preserve_parameter_grads_during_backward_capture(runner):
                 param.grad_added_to_main_grad = grad_added_to_main_grad
 
 
-class _CudagraphGlobalRecord:
+class _CudagraphGlobalRecord(metaclass=RoleScopedMeta):
     """A global datastructure that records of the ordering of all _CudaGraphRunner's
     first fwd or bwd passes. 'create_cudagraphs' will use this to create
-    cudagraphs in execution order, which is required for cudagraphs sharing a mempool."""
+    cudagraphs in execution order, which is required for cudagraphs sharing a mempool.
+
+    Each inference role (see `megatron.core.inference.roles`) keeps its own inference
+    record and captured runners, like its own `CudaGraphManager` memory pool."""
 
     """A global flag that if true, all cudagraph runners
     fwd and bwd passes will be performed using their cudagraphed versions."""
@@ -645,6 +650,7 @@ class _CudagraphGlobalRecord:
     # Without a graph owner these references cannot be released safely before process exit.
     unowned_capture_constants: dict[int, torch.Tensor] = {}
     captured_runners: WeakSet["_CudaGraphRunner"] = WeakSet()
+    _role_scoped = ("cudagraph_inference_record", "captured_runners")
 
     @classmethod
     def _enable_saved_tensors_observer(cls):
@@ -1561,6 +1567,8 @@ class _CudaGraphRunner(torch.nn.Module):
                     no_gc_during_capture(freeze=True),
                     capture_comm_context as capture_comms,
                     capture_constants(self.fwd_graph),
+                    # On a green-context capture stream, size GEMMs to its SMs.
+                    matmul_sm_target(CudaGraphManager.global_capture_stream),
                     torch.cuda.graph(
                         self.fwd_graph,
                         pool=self.mempool,
@@ -2047,7 +2055,7 @@ class _CudaGraphRunner(torch.nn.Module):
         return [x] if torch.is_tensor(x) else list(x)
 
 
-class CudaGraphManager(torch.nn.Module):
+class CudaGraphManager(torch.nn.Module, metaclass=RoleScopedMeta):
     """Creates and runs cudagraphs for a megatron module"""
 
     """A global mempool for when 'cuda_graph_use_single_mempool' is used."""
@@ -2055,6 +2063,10 @@ class CudaGraphManager(torch.nn.Module):
 
     """The stream local CUDA graphs warm up and capture on."""
     global_capture_stream = None
+
+    # Graphs of one pool replay one at a time, so every inference role (see
+    # `megatron.core.inference.roles`) captures into its own pool, on its own stream.
+    _role_scoped = ("global_mempool", "global_capture_stream")
 
     def __init__(
         self,
@@ -2263,6 +2275,9 @@ class CudaGraphManager(torch.nn.Module):
                 cache_key = (batch_size, inference_context.is_decode_only())
             else:
                 cache_key = inference_context.padded_batch_dimensions
+                graph_set = getattr(inference_context, "cuda_graph_set", None)
+                if graph_set is not None:
+                    cache_key = (cache_key, graph_set)
         is_in_checkpoint_fwd = is_checkpointing()
         if HAVE_TE_GRAPHS:
             is_in_checkpoint_fwd = is_in_checkpoint_fwd or is_fp8_activation_recompute_enabled()

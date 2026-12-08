@@ -16,6 +16,8 @@ from typing import Optional
 
 import torch
 
+from megatron.core.inference.roles import RoleScopedMeta
+
 try:
     import torch.distributed._symmetric_memory as symm_mem
 
@@ -156,8 +158,10 @@ class SymmetricMemoryBuffer:
         }
 
 
-class SymmetricMemoryManager:
+class SymmetricMemoryManager(metaclass=RoleScopedMeta):
     """Registry of lazily-initialized symmetric memory buffers.
+
+    Each inference role (see `megatron.core.inference.roles`) has its own registry.
 
     Usage::
 
@@ -167,6 +171,7 @@ class SymmetricMemoryManager:
 
     _buffers: dict[str, SymmetricMemoryBuffer] = {}
     _retired_buffers: dict[str, list[SymmetricMemoryBuffer]] = {}
+    _role_scoped = ("_buffers", "_retired_buffers")
     _default_size_mb: int = 512
 
     @classmethod

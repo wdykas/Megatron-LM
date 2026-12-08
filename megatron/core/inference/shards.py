@@ -24,6 +24,7 @@ def build_inference_pg_collection(
     expt_tp_size: Optional[int] = None,
     use_tp_pp_dp_mapping: bool = False,
     rank_offset: int = 0,
+    expert_interleave: int = 1,
 ) -> ProcessGroupCollection:
     """Build a ProcessGroupCollection for one inference model.
 
@@ -45,6 +46,11 @@ def build_inference_pg_collection(
             collocated inference (shares ranks with training); use a non-zero
             offset for non-collocated setups where inference ranks are disjoint
             from training ranks.
+        expert_interleave: Number of expert-parallel groups interleaved within each
+            block of ``ep_size * expert_interleave`` consecutive ranks: an expert-parallel
+            group takes every ``expert_interleave``-th rank of its block, so the ranks of
+            a block that hold the same experts are adjacent. ``1`` (default) gives
+            contiguous expert-parallel groups. Requires expert TP and PP of 1.
 
     Returns:
         ProcessGroupCollection configured for the inference model. On ranks
@@ -100,7 +106,19 @@ def build_inference_pg_collection(
     dp_cp_group = decoder_grid.create_pg(["cp", "dp"])
     tp_dp_cp_group = decoder_grid.create_pg(["tp", "cp", "dp"])
 
-    if use_tp_pp_dp_mapping:
+    expt_dp_dims = "dp"
+    if expert_interleave > 1:
+        assert expt_tp_size == 1 and pp_size == 1 and expt_dp_size % expert_interleave == 0, (
+            f"expert_interleave={expert_interleave} requires expert TP and PP of 1 and "
+            f"divides the expert data-parallel size ({expt_dp_size})"
+        )
+        expert_grid = HyperCommGrid(
+            [expt_tp_size, expert_interleave, ep_size, expt_dp_size // expert_interleave, pp_size],
+            ["tp", "replica", "ep", "dp", "pp"],
+            rank_offset=rank_offset,
+        )
+        expt_dp_dims = ["replica", "dp"]
+    elif use_tp_pp_dp_mapping:
         expert_grid = HyperCommGrid(
             [expt_tp_size, ep_size, pp_size, expt_dp_size],
             ["tp", "ep", "pp", "dp"],
@@ -122,7 +140,7 @@ def build_inference_pg_collection(
 
     ep_group = expert_grid.create_pg("ep")
     expt_tp_group = expert_grid.create_pg("tp")
-    expt_dp_group = expert_grid.create_pg("dp")
+    expt_dp_group = expert_grid.create_pg(expt_dp_dims)
     tp_ep_group = expert_grid.create_pg(["tp", "ep"])
     tp_ep_pp_group = expert_grid.create_pg(["tp", "ep", "pp"])
 
@@ -171,6 +189,12 @@ def build_inference_pg_collection(
         # *training* GTP layout and build a GTP-sharded inference model.
         gtp_remat=gtp_remat_group,
         expt_gtp_remat=expt_gtp_remat_group,
+        # With GTP_remat axes of size 1, the full data-distribution groups are the
+        # data-parallel groups. Left unset they read as None, and checkpointing would give
+        # every expert-DP replica the same replica id for its expert extra state.
+        dp_gtp_remat=dp_group,
+        dp_cp_gtp_remat=dp_cp_group,
+        expt_dp_gtp_remat=expt_dp_group,
     )
 
 

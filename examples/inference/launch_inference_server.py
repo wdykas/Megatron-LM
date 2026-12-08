@@ -127,7 +127,8 @@ async def _serve(args, model, tokenizer, inference_config):
         await llm.serve(serve_config, blocking=True)
 
 
-def main():
+def initialize():
+    """Parse the server's arguments and initialize Megatron; returns the arguments."""
     args = parse_and_validate_args(
         extra_args_provider=add_serve_args,
         args_defaults={'no_load_rng': True, 'no_load_optim': True},
@@ -145,17 +146,23 @@ def main():
     cfg = get_run_config()
     if (cfg.profiling.use_nsys_profiler or cfg.profiling.use_pytorch_profiler) and cfg.profiling.nvtx_ranges:
         configure_nvtx_profiling(True)
+    return args
 
-    tokenizer = get_tokenizer()
-    model, inference_config = _build_model_and_inference_config(args)
 
+def serve(args, model, inference_config):
+    """Serve HTTP requests until the server stops."""
     try:
-        asyncio.run(_serve(args, model, tokenizer, inference_config))
+        asyncio.run(_serve(args, model, get_tokenizer(), inference_config))
     except KeyboardInterrupt:
         print("Server process interrupted by user.")
     finally:
         if torch.distributed.is_initialized():
             torch.distributed.destroy_process_group()
+
+
+def main():
+    args = initialize()
+    serve(args, *_build_model_and_inference_config(args))
 
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@ from megatron.core.inference.model_inference_wrappers.abstract_model_inference_w
 from megatron.core.inference.model_inference_wrappers.gpt.gpt_inference_wrapper import (
     GPTInferenceWrapper,
 )
+from megatron.core.inference.roles import role_thread_context
 from megatron.core.inference.sampling_params import SamplingParams
 
 
@@ -57,12 +58,16 @@ class _EventLoopManager:
         import torch
 
         parent_device = torch.cuda.current_device() if torch.cuda.is_available() else None
+        # An inference role (co-resident serving) also carries over, with its CUDA stream.
+        enter_role = role_thread_context()
 
         loop_ready = threading.Event()
 
         def _run_loop() -> None:
             if parent_device is not None:
                 torch.cuda.set_device(parent_device)
+            if enter_role is not None:
+                enter_role()
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             self._loop = loop
