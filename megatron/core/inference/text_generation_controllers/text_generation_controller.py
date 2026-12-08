@@ -433,6 +433,15 @@ class TextGenerationController(MTPControllerMixin):
             context.logits_output_buffer = self._all_logits_cuda
         else:
             self._all_logits_cuda = None
+        # Staging for compacting the logits buffer's rows (`_compact_async_sched_forward`).
+        self._compacted_logits_cuda = None
+        if (
+            self._enable_cuda_graph
+            and context.config.preallocate_step_temporaries
+            and context.config.async_sched_mode == AsyncScheduleMode.ASYNC
+            and context.config.materialize_only_last_token_logits
+        ):
+            self._compacted_logits_cuda = torch.empty_like(self._all_logits_cuda[0])
         self._async_sched_forward = AsyncScheduleForwardState()
         # This buffer has a stable address across legacy, no-overlap, overlap,
         # and MTP routing. Sampling producers must copy into it rather than rebind it.
@@ -2230,7 +2239,15 @@ class TextGenerationController(MTPControllerMixin):
             else None
         )
 
-        compacted_logits = self._all_logits_cuda[:, survivor_token_idxs_cuda, :].contiguous()
+        if self._compacted_logits_cuda is not None:
+            compacted_logits = torch.index_select(
+                self._all_logits_cuda[0],
+                0,
+                survivor_token_idxs_cuda,
+                out=self._compacted_logits_cuda[: survivor_token_idxs.numel()],
+            ).unsqueeze(0)
+        else:
+            compacted_logits = self._all_logits_cuda[:, survivor_token_idxs_cuda, :].contiguous()
         if self._enable_cuda_graph:
             self._all_logits_cuda[:, : survivor_token_idxs.numel(), :].copy_(compacted_logits)
         else:
@@ -3245,7 +3262,10 @@ class TextGenerationController(MTPControllerMixin):
         if not had_pending_forward:
             if active_request_count == 0:
                 # An admission callback may resolve queued work without adding
-                # anything that requires a model forward.
+                # anything that requires a model forward. Expert-parallel peers entered
+                # this step expecting a forward from every rank, so join theirs.
+                if self._moe_dispatch_spans_ranks():
+                    self._run_dummy_async_sched_base_step()
                 return DynamicBatchControllerStepResult(decode_only=decode_only)
             return DynamicBatchControllerStepResult(decode_only=decode_only, primer_only=True)
 

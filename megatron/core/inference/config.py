@@ -3,7 +3,7 @@
 import warnings
 from dataclasses import InitVar, dataclass, field, replace
 from enum import Enum
-from typing import TYPE_CHECKING, List, Literal, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Callable, Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 import torch
 
@@ -14,6 +14,7 @@ from megatron.core.transformer.module import MegatronModule
 from megatron.core.utils import get_attr_wrapped_model
 
 if TYPE_CHECKING:
+    from megatron.core.inference.coresident.channel import ThreadChannel
     from megatron.core.inference.shards_spec import InferenceShardSpec
 
 
@@ -502,6 +503,35 @@ class MultimodalPromptConfig:
 
 
 @dataclass
+class PrefillOffloadConfig:
+    """Pairing of a decode engine with the co-resident prefill executor on its GPU.
+
+    The executor writes the engine's KV pages and recurrent-state buffers and runs every
+    prompt prefill the engine plans; the engine runs only decode forwards.
+    """
+
+    channel: "ThreadChannel"
+    """Messages to and from the prefill executor on this GPU."""
+
+    engine_group: torch.distributed.ProcessGroup
+    """Every engine rank of the deployment, without the prefill ranks. Takes the place
+    of the world in the engine's coordinator: its world barriers and communicator."""
+
+    prefill_drain_time: float = 0.2
+    """Seconds within which the default SM scheduler aims to compute the queued prompt
+    tokens (see `megatron.core.inference.coresident.sm_scheduler`)."""
+
+    decode_partitions: Dict[int, torch.cuda.Stream] = field(default_factory=dict)
+    """Streams confined to SM partitions (e.g. CUDA green contexts), by SM count, that
+    decode steps can run on beside a prefill round: a partition of N SMs is disjoint from
+    the prefill level of every other SM. Empty: decode steps always use every SM."""
+
+    sm_scheduler: Optional[Callable] = None
+    """Builds the engine's `CoresidentSmScheduler` from (total SMs, decode levels,
+    prefill levels, wave tokens); None for `default_sm_scheduler`."""
+
+
+@dataclass
 class InferenceConfig:
     """
     Config for inference.
@@ -817,6 +847,13 @@ class InferenceConfig:
     kv_transport_backend: Literal["nixl", "nccl"] = "nixl"
     """Backend for disaggregated KV and recurrent-state transfers."""
 
+    prefill_offload: Optional[PrefillOffloadConfig] = None
+    """Run prompt prefills in a co-resident process that shares this engine's memory.
+
+    The engine keeps scheduling, page allocation and the prefix cache, and runs decode
+    forwards only. Independent of `disaggregation_shards`.
+    """
+
     disaggregation_role: Optional[Literal["prefill", "decode"]] = None
     """This engine's side of a prefill/decode split, or None when not disaggregated.
 
@@ -854,6 +891,11 @@ class InferenceConfig:
     sampling_backend: Literal['torch', 'flashinfer'] = 'torch'
     """Which sampling kernels to use during inference. Falls back to "torch" with a warning if
     "flashinfer" is requested but the package is not installed."""
+
+    preallocate_step_temporaries: bool = False
+    """Keep the async scheduler's logits-compaction staging, whose size follows the batch, in
+    a buffer allocated once. Co-resident serving turns it on, since a device allocation there
+    can synchronize both roles."""
 
     offset_sampling_seed_by_dp_rank: bool = True
     """

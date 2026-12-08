@@ -374,6 +374,31 @@ class DynamicInferenceEngine(
         """Hook overridden by the KV-handoff engine composition."""
         return []
 
+    def _engine_world_group(self):
+        """The group of every engine rank serving together; None for the whole world.
+
+        Hook overridden by engines whose world also holds ranks that are not engines.
+        """
+        return None
+
+    def _prefill_round_done(self) -> bool:
+        """Whether a co-resident prefill process answered (MP coordinator only).
+
+        Hook overridden by the prefill-offload engine; the decision is broadcast to the
+        model-parallel group so every rank acts on the answer in the same step.
+        """
+        return False
+
+    def _on_prefill_round_done(self) -> None:
+        """Hook overridden by the prefill-offload engine."""
+        raise RuntimeError("This engine has no co-resident prefill process")
+
+    def _poll_prefill_progress(self) -> None:
+        """Observe a co-resident prefill process's progress on every rank, each step.
+
+        Hook overridden by the prefill-offload engine.
+        """
+
     def _record_handoff_completion_notification(
         self, request_id: int, failed: bool, source_safe: bool
     ) -> None:

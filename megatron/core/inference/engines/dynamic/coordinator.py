@@ -428,10 +428,10 @@ class CoordinatorMixin:
                 self.context.set_ep_zmq_communicator(self.expert_parallel_zmq_communicator)
 
         # initialize zmq-based world communicator for consensus barriers
-        total_world_size = torch.distributed.get_world_size()
-        if total_world_size > 1:
+        world_group = self._engine_world_group()
+        if torch.distributed.get_world_size(world_group) > 1:
             self.world_zmq_communicator = AsyncZMQCommunicator(
-                self.zmq_context, process_group=None, hostname=hostname
+                self.zmq_context, process_group=world_group, hostname=hostname
             )
 
         if spawn_coordinator:
@@ -762,6 +762,7 @@ class CoordinatorMixin:
 
         nvtx_range_push("drain_zmq_socket")
         all_messages = []
+        self._poll_prefill_progress()
         if self.is_mp_coordinator:
             # Locally-generated notifications are single-frame messages, so they
             # are wrapped to match the frame-list shape of socket traffic.
@@ -774,6 +775,10 @@ class CoordinatorMixin:
                 ]
                 for request_id, failed, source_safe in self._drain_handoff_completion_notifications()
             )
+            if self._prefill_round_done():
+                all_messages.append(
+                    [msgpack.packb([Headers.PREFILL_ROUND_DONE.value], use_bin_type=True)]
+                )
             while True:
                 try:
                     # Receive messages in a non-blocking way.
@@ -961,6 +966,8 @@ class CoordinatorMixin:
                 self._record_handoff_completion_notification(
                     int(data[1]), bool(data[2]), source_safe
                 )
+            elif header == Headers.PREFILL_ROUND_DONE:
+                self._on_prefill_round_done()
             elif header == Headers.ABORT_REQUEST:
                 request_id = int(data[1])
                 if self.abort_kv_handoff(request_id):
@@ -1176,7 +1183,7 @@ class CoordinatorMixin:
         return global_work, global_consensus == -1
 
     async def _world_barrier(self):
-        """World-wide ZMQ all-reduce barrier for global rank consensus.
+        """ZMQ all-reduce barrier across every engine rank (`_engine_world_group`).
 
         Used for all state transitions that require global synchronization:
         PAUSING → PAUSED, UNPAUSING → RUNNING, SUSPENDING → SUSPENDED,
