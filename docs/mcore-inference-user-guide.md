@@ -892,6 +892,80 @@ yet covered — notably video, audio, and pipeline parallelism.
 
 ## Disaggregated Prefill and Decode
 
+### Co-resident prefill and decode with green contexts
+
+Prefill and decode can run as two roles of one process on every GPU, sharing one copy of
+the weights and of the KV pages and recurrent-state buffers. The decode engine
+(scheduling, prefix cache, HTTP frontend, decode forwards) runs on the process's main
+thread and the prefill executor on a worker thread. For each wave of new prompts the
+engine plans pages, prefix-cache hits and recurrent-state slots, and the executor
+computes those prompts in place while the engine keeps decoding. Finished prompts join
+the decode batch without copying any state. Prefill runs in CUDA green contexts over a
+share of the SMs, so its thread blocks never occupy all of the SMs decode needs.
+
+```bash
+export CUDA_VISIBLE_DEVICES=0,1,2,3
+bash examples/inference/run_green_server.sh "${MODEL_ARGS[@]}" \
+    --expert-model-parallel-size 4 --inference-dynamic-batching-prefix-caching \
+    --inference-cuda-graph-all-prefills --coresident-prefill-whole-gpu --port 5000
+```
+
+Run the launcher once per node; for several nodes set `NNODES`, `NODE_RANK`,
+`MASTER_ADDR` and `MASTER_PORT`, and pass `--coordinator-host 0.0.0.0` so engines on
+other nodes can reach the coordinator. Clients use the server's usual HTTP endpoints on
+the first node.
+
+**SM shares.** By default (`--coresident-prefill-sms auto`) the decode engine runs on
+every SM and each prefill round runs on one of several green-context partitions, derived
+from the GPU: the largest partition that leaves decode one SM group, and its halvings at
+the GPU's SM-group granularity. With `--coresident-prefill-whole-gpu`, prefill also gets
+the whole GPU while no decode request runs. A CUDA graph runs on the SMs of the stream it
+was captured on, so prefill captures one graph set per partition; partitions are kept,
+largest first, while every rank has memory for another set. Explicit counts
+(`--coresident-prefill-sms N[,N...]`) override the derived ones.
+
+**SM scheduler.** The engine picks each round's partition (`--coresident-sm-policy`,
+see `megatron.core.inference.coresident.sm_scheduler`). The default, `rate`, measures for
+each partition the decode slowdown beside a round, the round time per prompt token and
+the prompt arrival rate, and gives prefill the partition with the lowest steady-state
+cost: decoding requests' lost progress plus arriving prompts' queueing delay. `fixed:N`
+gives prefill N SMs; `--coresident-decode-sms N[,N...]` instead confines decode to
+disjoint partitions beside prefill rounds.
+
+**Deadlock freedom.** Symmetric-memory collectives spin until the same block index runs
+on every peer GPU. With two roles on one GPU, one role's spinning blocks could hold the
+SMs another role's blocks need while the reverse holds on a peer GPU. Each role's
+collective grid is therefore capped so that both roles' spinning grids fit, one block
+per SM, in the fewest SMs either role can be confined to. Decode's grid is measured at
+startup: the fewest blocks whose all-gather + reduce-scatter at decode's largest step is
+within `--coresident-decode-collective-tolerance-us` (2 by default) of the largest grid
+allowed. Partitions too small to hold prefill's grid beside decode's are dropped.
+
+**Synchronization.** The roles share one CUDA context, so no CUDA call of one role may
+wait on the other's work. The launcher loads all kernels at startup
+(`CUDA_MODULE_LOADING=EAGER`), gives the process's streams separate hardware queues
+(`CUDA_DEVICE_MAX_CONNECTIONS=32`; with one connection a role's copies queue behind the
+other role's spinning kernels), creates every NCCL communicator when its group is built,
+and keeps per-step temporaries in buffers allocated once. The prefill executor waits on
+the host for the engine's writes and its own forwards.
+`MCORE_INFERENCE_CONTEXT_SYNC_CHECK=warn` (default), `strict` or `off` reports
+context-synchronizing work that still happens while serving (device allocations and
+frees, out-of-memory retries, kernel loads), with the role and call site.
+
+Each role builds its own process groups, over the same ranks but with separate
+communicators, and its own copy of the process-wide inference state (symmetric-memory
+buffers, MoE dispatcher metadata, the CUDA graph memory pool and capture record; see
+`megatron.core.inference.roles`). Prefill can use a smaller expert-parallel size
+(`--prefill-expert-model-parallel-size`), as replicas whose ranks own a superset of the
+experts decode serves on the same GPU. With tensor parallelism both roles use the
+server's `--tensor-model-parallel-size` and the same expert-parallel size. This mode
+requires prefix caching, PP1 and expert tensor parallelism 1, and does not support
+speculative decoding, chunked prefill or prompt log-probs. Both threads share one Python
+interpreter; `--coresident-switch-interval-us` (200 by default) bounds how long one
+thread's Python holds it.
+
+### Native HTTP serving on separate GPUs
+
 The native HTTP server can run prefill and decode on separate GPUs; no Dynamo
 deployment or client-side handoff is needed. Enable it with role-tagged
 `--inference-shards` and prefix caching on
