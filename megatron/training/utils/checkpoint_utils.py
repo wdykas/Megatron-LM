@@ -81,21 +81,35 @@ def get_checkpoint_train_state_filename(checkpoints_path: str, prefix: Optional[
         return join_paths(checkpoints_path, f"{prefix}_{TRAIN_STATE_FILE}")
 
 
-def read_train_state(train_state_filename: str) -> TrainState:
-    """Read the train state metadata from a .pt file (rank 0 only).
+def _group_source_rank(group: Optional[torch.distributed.ProcessGroup]) -> int:
+    """Global rank of the first rank of `group` (the default group when None)."""
+    return 0 if group is None else torch.distributed.get_global_rank(group, 0)
 
-    Reads the file on rank 0 and broadcasts the result to other ranks if
-    torch.distributed is initialized. Otherwise, loads the file locally.
+
+def _group_size(group: Optional[torch.distributed.ProcessGroup]) -> int:
+    return safe_get_world_size() if group is None else torch.distributed.get_world_size(group)
+
+
+def read_train_state(
+    train_state_filename: str, group: Optional[torch.distributed.ProcessGroup] = None
+) -> TrainState:
+    """Read the train state metadata from a .pt file (first rank of `group` only).
+
+    Reads the file on the first rank of `group` and broadcasts the result to the
+    group's other ranks if torch.distributed is initialized. Otherwise, loads the file
+    locally.
 
     Args:
         train_state_filename: Path to the train state .pt file.
+        group: Ranks reading the checkpoint together (default: every rank).
 
     Returns:
         An initialized TrainState object.
     """
     if torch.distributed.is_initialized():
         state_obj = [None]
-        if safe_get_rank() == 0:
+        src = _group_source_rank(group)
+        if safe_get_rank() == src:
             try:
                 if MultiStorageClientFeature.is_enabled():
                     msc = MultiStorageClientFeature.import_package()
@@ -114,8 +128,8 @@ def read_train_state(train_state_filename: str) -> TrainState:
                 sys.stderr.write(error_msg + "\n")
                 state_obj[0] = {"error": True, "msg": error_msg}
 
-        print_rank_0(f"Broadcasting TrainState from rank 0 to all {safe_get_world_size()} ranks")
-        torch.distributed.broadcast_object_list(state_obj, src=0)
+        print_rank_0(f"Broadcasting TrainState from rank {src} to all {_group_size(group)} ranks")
+        torch.distributed.broadcast_object_list(state_obj, src=src, group=group)
 
         if isinstance(state_obj[0], dict) and state_obj[0].get("error", False):
             raise RuntimeError(state_obj[0]["msg"])
@@ -172,13 +186,17 @@ def _prepare_run_config(config_dict: Any) -> dict[str, Any]:
     return apply_run_config_backward_compat(config_dict)
 
 
-def read_run_config(run_config_filename: str) -> dict[str, Any]:
-    """Read the run configuration from a YAML file (rank 0 only).
+def read_run_config(
+    run_config_filename: str, group: Optional[torch.distributed.ProcessGroup] = None
+) -> dict[str, Any]:
+    """Read the run configuration from a YAML file (first rank of `group` only).
 
-    Reads the file on rank 0 and broadcasts the result to other ranks.
+    Reads the file on the first rank of `group` and broadcasts the result to the
+    group's other ranks.
 
     Args:
         run_config_filename: Path to the run config YAML file.
+        group: Ranks reading the checkpoint together (default: every rank).
 
     Returns:
         A dictionary containing the run configuration.
@@ -195,8 +213,9 @@ def read_run_config(run_config_filename: str) -> dict[str, Any]:
 
     if torch.distributed.is_initialized():
         config_obj = [None]
+        src = _group_source_rank(group)
 
-        if safe_get_rank() == 0:
+        if safe_get_rank() == src:
             try:
                 if MultiStorageClientFeature.is_enabled():
                     msc = MultiStorageClientFeature.import_package()
@@ -212,10 +231,10 @@ def read_run_config(run_config_filename: str) -> dict[str, Any]:
                 config_obj[0] = {"error": True, "msg": error_msg}
 
         print_rank_0(
-            f"Broadcasting config from rank 0 to all {safe_get_world_size()} ranks",
+            f"Broadcasting config from rank {src} to all {_group_size(group)} ranks",
             rank=safe_get_rank(),
         )
-        torch.distributed.broadcast_object_list(config_obj, src=0)
+        torch.distributed.broadcast_object_list(config_obj, src=src, group=group)
 
         if isinstance(config_obj[0], dict) and config_obj[0].get("error", False):
             raise RuntimeError(config_obj[0]["msg"])

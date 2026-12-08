@@ -167,7 +167,9 @@ def _warn_on_unloaded_checkpoint_tensors(
     if checkpoint.ckpt_step is not None:
         release = False
     else:
-        _, release = read_metadata(get_checkpoint_tracker_filename(checkpoint.load))
+        _, release = read_metadata(
+            get_checkpoint_tracker_filename(checkpoint.load), group=checkpoint_group
+        )
     if torch.distributed.get_rank(checkpoint_group) != 0:
         return
 
