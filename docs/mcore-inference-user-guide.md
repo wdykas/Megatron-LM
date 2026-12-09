@@ -27,6 +27,7 @@ The legacy static engine is deprecated. New work should target the dynamic path 
 - [OpenAI-Compatible HTTP Server](#openai-compatible-http-server)
 - [Weight Refit and Resharding for RL](#weight-refit-and-resharding-for-rl)
 - [Multimodal (Vision-Language) Inference](#multimodal-vision-language-inference)
+- [Co-resident Prefill and Decode](#co-resident-prefill-and-decode)
 - [Disaggregated Prefill and Decode](#disaggregated-prefill-and-decode)
 - [Customizing the Pipeline](#customizing-the-pipeline)
    - [Pipeline anatomy](#pipeline-anatomy)
@@ -887,6 +888,94 @@ implement `forward_lm_only`. As an alternative to wiring this up yourself,
 `tools/run_dynamic_text_generation_server.py` auto-detects VLM versus GPT from
 the checkpoint. Refer to [Known Limitations](#known-limitations) for what is not
 yet covered — notably video, audio, and pipeline parallelism.
+
+---
+
+## Co-resident Prefill and Decode
+
+Prefill and decode can share every GPU. The engine decodes on all SMs. Meanwhile, a prefill
+thread in the same process computes new prompts in place, in the engine's KV pages and
+recurrent-state buffers, on a CUDA green context that limits it to a share of the SMs.
+Both use the same model weights, stored once, and the same parallelism. Finished prompts
+join the decode batch without copying any state.
+
+To enable it, set `InferenceConfig.coresident` to a `CoresidentConfig`. The engine returned
+by `build_dynamic_inference_engine` then runs both phases behind the usual interface,
+including suspend, resume and weight refit. It needs PyTorch 2.12 or newer, for
+`torch.cuda.GreenContext` with work-queue configuration. On the standard server, pass
+`--inference-coresident-prefill`:
+
+```bash
+CUDA_MODULE_LOADING=EAGER torchrun --nproc-per-node 4 examples/inference/launch_inference_server.py \
+    "${MODEL_ARGS[@]}" --inference-coresident-prefill \
+    --expert-model-parallel-size 4 --inference-dynamic-batching-prefix-caching \
+    --inference-cuda-graph-all-prefills --port 5000
+```
+
+On multiple nodes, also pass `--coordinator-host 0.0.0.0` so engines on other nodes can
+reach the coordinator.
+
+**Process environment.** The two threads share one process, so a CUDA call in one thread
+must never wait on the other thread's work. Each thread issues its work on a green context
+with its own hardware queues. The engine's green context covers every SM. Set
+`CUDA_MODULE_LOADING=EAGER` before launching. Otherwise CUDA loads each kernel module at its
+first launch, and that load waits for every kernel in the process, including the other
+thread's collectives. CUDA reads the variable when it initializes, and importing Megatron
+initializes CUDA, so set it in the launch environment. The engine raises an error if it is
+not set.
+
+**SM shares.** Each prefill round runs on one of a few green-context partitions. By default
+they are derived from the GPU. You can set them with `CoresidentConfig.prefill_sms`
+(`--inference-coresident-prefill-sms`). The defaults are the largest partition that still
+leaves decode one SM group, its halvings, and the whole GPU for when no decode request is
+running. Each round, the engine's SM scheduler gives prefill the partition with the lowest
+measured cost. The cost is the progress that decoding requests lose plus the time that
+arriving prompts wait in the queue.
+
+**CUDA graphs.** A CUDA graph runs on the SMs of the stream it was captured on, so prefill
+captures its own graphs for each partition: 16 evenly spaced sizes, whatever
+`num_cuda_graphs` says, because prefill waves come in every size. It captures the largest
+partitions first, for as long as every rank has memory for another set. The engine's own
+graphs serve decode only and follow your graph settings.
+
+**Avoiding deadlock.** Symmetric-memory collectives synchronize with peer GPUs. A collective
+that spins inside every block could hold the SMs that the other thread's kernels need, while
+the reverse happens on a peer GPU. To prevent this, co-resident engines run each
+collective's barrier as a separate one-block kernel (`symm_mem_decoupled_barriers`,
+`SymmetricMemory.barrier()`). A waiting thread then holds at most one SM. A barrier waits
+for its peers no longer than the default process group's timeout. If a peer's process
+dies, the other ranks fail with a CUDA error once that time passes, instead of hanging.
+
+**One engine per thread state.** While a co-resident engine serves, from build or resume
+until suspend or shutdown, it holds its thread state: the thread's CUDA work runs on the
+engine's stream, and collectives in that state use decoupled barriers. Threads without a
+thread state share one. Build other engines while the co-resident engine is suspended, or on
+a thread with a thread state of its own (`set_thread_state`).
+
+**Memory pressure.** When decoding requests outgrow the KV memory, the engine evicts some as
+usual. The prefill thread recomputes their prompt and generated tokens, and they resume.
+
+**Requirements and limits.**
+- `--transformer-impl inference_optimized`, prefix caching, and pipeline and expert tensor
+  parallelism of 1.
+- With tensor or expert parallelism, every per-step collective of either thread runs in
+  symmetric memory with decoupled barriers, never NCCL. That needs `--sequence-parallel`,
+  the NVLS MoE token dispatcher and Triton NVLS kernels.
+- An NVLS multicast mapping for the symmetric-memory buffers. Multicast objects come from a
+  pool that every job on the NVLink domain (for example an NVL72 rack) shares. If other
+  jobs have used it up, the engine fails at its first multicast use (CUDA graph capture, or
+  its first step without graphs) with an error that names the missing mapping.
+- Either RNG tracker works, the inference one (`--inference-rng-tracker`) or the training
+  one. The prefill thread never forks the RNG state.
+- With tensor parallelism, MoE routing replay is not supported, because its record is
+  gathered in NCCL.
+- Text-only models, without speculative decoding, prompt log-probs, or the batch-invariant
+  and EP-invariant reductions, whose kernels synchronize inside every block.
+
+**Pausing and refit.** Pausing the engine stops new prefill waves. Refit the weights between
+`suspend()` and `resume()`, as for the native engine. A refit in place reaches the prefill
+thread, which shares the weights. On `resume()`, the engine rebuilds its prefill copy if
+the refit rebound the weights to new tensors.
 
 ---
 
