@@ -557,6 +557,19 @@ projections use 64-row tiles, it can accept 19 more. An idle expert has zero cap
 multiple tokens compete for the last available rows, dispatch order breaks the tie. Admitted
 weights come from the checkpoint's sigmoid scores and share its original total routing mass.
 
+```mermaid
+flowchart TD
+    A["Trained sigmoid router scores each token"] --> B["Keep its ordinary top-k expert IDs"]
+    A --> C["Propose the next distinct experts"]
+    B --> D["Gather tokens, routes and scores across expert-parallel ranks"]
+    C --> D
+    D --> E["Count ordinary assignments per expert"]
+    E --> F["Admit proposals into spare rows of already scheduled tiles"]
+    F --> G["Normalize accepted weights per token"]
+    G --> H["Grouped FC1 → nonlinear activation → grouped FC2"]
+    H --> I["Combine expert outputs for each token"]
+```
+
 The default applies the option to all routed layers during globally decode-only dynamic steps.
 Use `--inference-moe-decode-extra-layers` with one-based **physical model layer numbers** to
 narrow it. For example, layers 3 and 5 are selected with
