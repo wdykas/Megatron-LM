@@ -8,6 +8,15 @@ import triton.language as tl
 
 
 @triton.jit
+def _active_histogram(ids, active, bins: tl.constexpr):
+    # Some GPU histogram lowerings map -1 to the last bin. Count only in-range
+    # indices and remove the deliberate padding contribution to bin zero.
+    counts = tl.histogram(tl.where(active, ids, 0), bins)
+    padding = tl.sum((~active).to(tl.int32))
+    return counts - tl.where(tl.arange(0, bins) == 0, padding, 0)
+
+
+@triton.jit
 def _propose(
     LOGITS,
     BIAS,
@@ -45,7 +54,7 @@ def _propose(
     bits = priority.to(tl.uint32, bitcast=True)
     sortable = bits ^ tl.where(bits >> 31 != 0, 0xFFFFFFFF, 0x80000000).to(tl.uint32)
     keys = sortable.to(tl.uint64) * BINS + (BINS - 1 - experts).to(tl.uint64)
-    excluded = tl.histogram(primary, BINS) > 0
+    excluded = _active_histogram(primary, (slot < BASE) & (primary >= 0), BINS) > 0
     keys = tl.where((experts < EXPERTS) & ~excluded, keys, 0)
     extra_slot = tl.arange(0, EXTRA_PAD)
     best = tl.gather(tl.sort(keys, descending=True), extra_slot, 0)
@@ -110,9 +119,9 @@ def _count_routes(
     slot = pos % PAD_WIDTH
     live = (row < ROWS) & (row < tl.load(VALID)) & (slot < WIDTH)
     expert = tl.load(IDS + row * WIDTH + slot, live, other=-1).to(tl.int32)
-    # tl.histogram ignores values outside [0, BINS), including the -1 padding ID.
-    mandatory = tl.histogram(tl.where(slot < BASE, expert, -1), BINS)
-    proposed = tl.histogram(tl.where(slot >= BASE, expert, -1), BINS)
+    valid = live & (expert >= 0) & (expert < EXPERTS)
+    mandatory = _active_histogram(expert, valid & (slot < BASE), BINS)
+    proposed = _active_histogram(expert, valid & (slot >= BASE), BINS)
     index = tl.arange(0, BINS)
     tl.store(COUNTS + group * EXPERTS + index, mandatory, index < EXPERTS)
     tl.store(PROPOSALS + group * EXPERTS + index, proposed, index < EXPERTS)

@@ -1668,19 +1668,31 @@ class InferenceTopKRouter(TopKRouter):
 
     def _decode_capacity_proposals(self, hidden_states, real_tokens):
         """Append disjoint candidates while preserving the checkpoint's ordinary top-k and bias."""
+        logits = self.gating(hidden_states)
+        flat = logits.reshape(-1, self.config.num_moe_experts)
+        first_token = self.tp_group.rank() * flat.size(0) if self.config.sequence_parallel else 0
+        extra = self.config.inference_moe_decode_extra_experts
+        if extra in (1, 2) and self.qb_beta is None and self._uses_sigmoid_topk_kernel(flat, None):
+            return sigmoid_topk_routing(
+                flat.contiguous(),
+                self.expert_bias.float(),
+                self.topk,
+                self.config.moe_router_topk_scaling_factor,
+                extra=extra,
+                real_tokens=real_tokens,
+                first_token=first_token,
+            )
+
         from megatron.core.inference.moe.decode_capacity import propose_decode_routes
 
-        logits = self.gating(hidden_states)
         probs, mandatory = self._route_inference_logits(logits, None)
-        logits = logits.reshape(-1, self.config.num_moe_experts)
-        first_token = self.tp_group.rank() * logits.size(0) if self.config.sequence_parallel else 0
         return propose_decode_routes(
-            logits,
+            flat,
             mandatory.reshape(-1, self.topk),
             probs.reshape(-1, self.topk),
             real_tokens,
             first_token,
-            self.config.inference_moe_decode_extra_experts,
+            extra,
             self.config.moe_router_topk_scaling_factor or 1.0,
             self.qb_beta if self.qb_beta is not None else self.expert_bias,
             self.qb_beta is not None,

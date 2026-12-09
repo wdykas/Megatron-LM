@@ -551,7 +551,11 @@ existing checkpoint's dynamic generation or server command:
 --inference-moe-decode-extra-experts 2
 ```
 
-Keep the checkpoint's ordinary `--moe-router-topk`. Each extra assignment evaluates another
+Keep the checkpoint's ordinary `--moe-router-topk`. With `--inference-moe-router-backend triton`,
+routers eligible for the native FP32 biased sigmoid top-k kernel select one or two extra
+candidates in the same pass over the scores. Other configurations use a separate proposal pass.
+
+Each extra assignment evaluates another
 trained expert, including its nonlinear activation. If an expert has 45 assignments and both
 projections use 64-row tiles, it can accept 19 more. An idle expert has zero capacity. When
 multiple tokens compete for the last available rows, dispatch order breaks the tie. Admitted

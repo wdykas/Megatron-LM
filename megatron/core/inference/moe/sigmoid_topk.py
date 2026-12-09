@@ -48,6 +48,9 @@ def _sigmoid_topk_kernel(
     indices_ptr,
     num_tokens,
     scaling_factor,
+    real_tokens_ptr,
+    first_token,
+    EXTRA: tl.constexpr,
     NUM_EXPERTS: tl.constexpr,
     BIAS_STRIDE: tl.constexpr,
     EXPERTS_POW2: tl.constexpr,
@@ -117,12 +120,12 @@ def _sigmoid_topk_kernel(
     )
     selected = above | selected_tied
 
-    out_base = rows64 * TOPK
-    tl.store(
-        indices_ptr + out_base[:, None] + slot,
-        tl.broadcast_to(cols[None, :], (BLOCK_T, EXPERTS_POW2)).to(tl.int64),
-        mask=selected & row_mask[:, None],
-    )
+    out_base = rows64 * (TOPK + EXTRA)
+    expert_ids = tl.broadcast_to(cols[None, :], (BLOCK_T, EXPERTS_POW2)).to(tl.int64)
+    if EXTRA:
+        live = rows64 + first_token < tl.load(real_tokens_ptr)
+        expert_ids = tl.where(live[:, None], expert_ids, -1)
+    tl.store(indices_ptr + out_base[:, None] + slot, expert_ids, mask=selected & row_mask[:, None])
 
     if TOPK < 8:
         # Selected sigmoid scores in output order; exactly one column per slot, so
@@ -145,6 +148,21 @@ def _sigmoid_topk_kernel(
             probs = probs * scaling_factor
         tl.store(probs_ptr + out_base[:, None] + slot, probs, mask=selected & row_mask[:, None])
 
+    # The primary output uses the ordinary router's exact ordering and arithmetic.
+    # Decode adds its next choices from the scores still resident in this CTA.
+    if EXTRA:
+        remaining = col_mask[None, :] & ~selected
+        for j in tl.static_range(EXTRA):
+            best = tl.max(tl.where(remaining, keys, lowest), axis=1)
+            tied_best = remaining & (keys == best[:, None])
+            winner = tl.min(tl.where(tied_best, cols[None, :], EXPERTS_POW2), axis=1)
+            is_winner = cols[None, :] == winner[:, None]
+            score = tl.sum(tl.where(is_winner, scores, 0.0), axis=1)
+            optional_weight = score * (scaling_factor / denom)
+            tl.store(indices_ptr + out_base + TOPK + j, tl.where(live, winner, -1), mask=row_mask)
+            tl.store(probs_ptr + out_base + TOPK + j, optional_weight, mask=row_mask)
+            remaining = remaining & ~is_winner
+
 
 def sigmoid_topk_routing(
     logits: torch.Tensor,
@@ -153,6 +171,10 @@ def sigmoid_topk_routing(
     scaling_factor: Optional[float] = None,
     block_tokens: Optional[int] = None,
     batch_invariant: bool = False,
+    *,
+    extra: int = 0,
+    real_tokens: Optional[torch.Tensor] = None,
+    first_token: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Dense sigmoid top-k routing with an expert bias.
 
@@ -175,9 +197,13 @@ def sigmoid_topk_routing(
             more or up to 128 experts, and four otherwise.
         batch_invariant: keep the launch configuration independent of the number of
             tokens, so each row's probabilities and indices do not depend on the batch.
+        extra: Append up to two distinct decode proposals per token, in priority order.
+        real_tokens: Device scalar giving the unpadded token count for proposal routing.
+        first_token: Global index of the first local row under sequence parallelism.
 
     Returns:
-        probs [num_tokens, topk] fp32 and top_indices [num_tokens, topk] int64.
+        probs and top_indices of shape [num_tokens, topk + extra]. Proposal weights use
+        the primary normalization mass, ready for post-dispatch admission.
     """
     assert logits.dim() == 2 and logits.dtype == torch.float32 and logits.is_contiguous()
     assert expert_bias.dim() == 1, "expert_bias must be one-dimensional"
@@ -198,8 +224,10 @@ def sigmoid_topk_routing(
             block_tokens = 1 if num_experts <= 128 else 4
             num_warps = 1 if num_experts <= 128 else 4
     assert block_tokens > 0 and block_tokens & (block_tokens - 1) == 0
-    probs = torch.empty(num_tokens, topk, dtype=torch.float32, device=logits.device)
-    indices = torch.empty(num_tokens, topk, dtype=torch.int64, device=logits.device)
+    assert 0 <= extra <= min(2, num_experts - topk)
+    assert not extra or (real_tokens is not None and not batch_invariant)
+    probs = torch.empty(num_tokens, topk + extra, dtype=torch.float32, device=logits.device)
+    indices = torch.empty(num_tokens, topk + extra, dtype=torch.int64, device=logits.device)
     if num_tokens == 0:
         return probs, indices
     _sigmoid_topk_kernel[(triton.cdiv(num_tokens, block_tokens),)](
@@ -209,6 +237,9 @@ def sigmoid_topk_routing(
         indices,
         num_tokens,
         float(scaling_factor) if scaling_factor else 1.0,
+        real_tokens,
+        first_token,
+        EXTRA=extra,
         NUM_EXPERTS=num_experts,
         BIAS_STRIDE=expert_bias.stride(0),
         EXPERTS_POW2=triton.next_power_of_2(num_experts),

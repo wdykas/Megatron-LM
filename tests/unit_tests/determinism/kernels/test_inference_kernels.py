@@ -937,6 +937,27 @@ def test_decode_capacity_uses_each_nvls_owners_row_tiles():
     assert torch.equal(actual.cpu(), expected)
 
 
+def test_decode_capacity_last_expert_excludes_padded_slots():
+    """The sentinel for non-routes must not consume or create capacity at the last expert."""
+    from megatron.core.inference.moe.decode_capacity import admit_decode_routes
+
+    rows, base, experts, tile = 33, 10, 512, 16
+    primary = torch.arange(base, device="cuda").expand(rows, base).clone()
+    optional = torch.full((rows, 1), experts - 1, dtype=torch.long, device="cuda")
+    for active in (0, 1, 16):
+        primary[:, 0] = 0
+        primary[:active, 0] = experts - 1
+        optional[:active] = 0
+        optional[active:] = experts - 1
+        ids = torch.cat((primary, optional), dim=1)
+        actual, _ = admit_decode_routes(
+            ids, torch.ones_like(ids, dtype=torch.float32), base, experts, tile, _dev_scalar(17)
+        )
+        admitted = (actual[:, base] == experts - 1).sum().item()
+        assert admitted == min((-active) % tile, 17 - active)
+        assert (actual[17:] == -1).all()
+
+
 def test_decode_capacity_graph_tracks_live_rows():
     """Replay one captured route plan while the live prefix shrinks and grows."""
     from megatron.core.inference.moe.decode_capacity import (
@@ -1113,6 +1134,47 @@ def test_sigmoid_topk_routing_replay(num_experts, topk, scaling_factor, num_toke
         backward=False,
         what=f"sigmoid_topk_routing[tokens={num_tokens}, experts={num_experts}, topk={topk}]",
     )
+
+
+@pytest.mark.parametrize(
+    "experts,base,extra,rows", [(31, 4, 1, 7), (193, 6, 2, 9), (512, 10, 2, 1024), (512, 22, 2, 37)]
+)
+def test_sigmoid_topk_fused_decode_proposals(experts, base, extra, rows):
+    """Keep the ordinary router's IDs and weights, including ties, SP offsets and graph padding."""
+    from megatron.core.inference.moe.decode_capacity import propose_decode_routes
+    from megatron.core.inference.moe.sigmoid_topk import sigmoid_topk_routing
+
+    seeded()
+    logits = torch.randn(rows, experts, device="cuda")
+    logits[::4] = 0
+    logits[1::4, : base + extra + 3] = 8
+    logits[0, :base] = 8
+    logits[0, -1] = 6
+    bias = torch.zeros(experts * 2, device="cuda")[::2]
+    first_token = 9
+    live = _dev_scalar(first_token + rows - 2)
+    with torch.inference_mode():
+        weights, primary = sigmoid_topk_routing(logits, bias, base, 3.16)
+        ref_weights, ref_ids = propose_decode_routes(
+            logits, primary, weights, live, first_token, extra, 3.16, bias, False
+        )
+        actual_weights, actual_ids = sigmoid_topk_routing(
+            logits, bias, base, 3.16, extra=extra, real_tokens=live, first_token=first_token
+        )
+        assert actual_ids[0, base].item() == experts - 1
+        assert torch.equal(actual_ids, ref_ids)
+        assert torch.equal(actual_weights[:, :base], weights)
+        torch.testing.assert_close(
+            actual_weights[:, base:], ref_weights[:, base:], atol=2e-7, rtol=4e-7
+        )
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            _, replay_ids = sigmoid_topk_routing(
+                logits, bias, base, 3.16, extra=extra, real_tokens=live, first_token=first_token
+            )
+        live.fill_(first_token)
+        graph.replay()
+        assert (replay_ids == -1).all()
 
 
 # --- batch-invariant kernels -----------------------------------------------------------------
