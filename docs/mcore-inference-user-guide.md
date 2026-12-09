@@ -560,6 +560,8 @@ trained expert, including its nonlinear activation. If an expert has 45 assignme
 projections use 64-row tiles, it can accept 19 more. An idle expert has zero capacity. When
 multiple tokens compete for the last available rows, dispatch order breaks the tie. Admitted
 weights come from the checkpoint's sigmoid scores and share its original total routing mass.
+When the entire dispatch buffer fits in 32 rows, up to four participating ranks, 512 experts
+and 16 routes per token can use a single kernel to count and admit assignments.
 
 ```mermaid
 flowchart TD

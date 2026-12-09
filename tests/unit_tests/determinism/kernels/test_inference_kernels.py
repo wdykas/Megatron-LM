@@ -937,6 +937,36 @@ def test_decode_capacity_uses_each_nvls_owners_row_tiles():
     assert torch.equal(actual.cpu(), expected)
 
 
+@pytest.mark.parametrize("live", [0, 7, 32])
+def test_decode_capacity_single_group_matches_padded_dispatch(live):
+    """One CTA and a larger dispatch must make the same choices across uneven TP replicas."""
+    from megatron.core.inference.moe.decode_capacity import admit_decode_routes
+
+    seeded()
+    scores = torch.randn(33, 32, device="cuda")
+    weights, ids = scores.sigmoid().topk(6)
+    counts = torch.tensor([0, 1, 30, 1], device="cuda", dtype=torch.int32)
+    owners = torch.tensor([1, 0, 1, 0], device="cuda", dtype=torch.int32)
+
+    def run(rows):
+        return admit_decode_routes(
+            ids[:rows],
+            weights[:rows],
+            4,
+            32,
+            8,
+            _dev_scalar(live),
+            nvls_metadata=(counts, owners),
+            num_local_experts=16,
+            row_tiles=((8, 4), (32, 8), (128, 16)),
+        )
+
+    small = run(32)
+    padded = run(33)
+    for actual, reference in zip(small, padded):
+        assert torch.equal(actual, reference[:32])
+
+
 def test_decode_capacity_last_expert_excludes_padded_slots():
     """The sentinel for non-routes must not consume or create capacity at the last expert."""
     from megatron.core.inference.moe.decode_capacity import admit_decode_routes

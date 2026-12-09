@@ -128,6 +128,14 @@ def _count_routes(
 
 
 @triton.jit
+def _tile_for_token_hint(hint, row_tiles: tl.constexpr):
+    tile = tl.full(hint.shape, row_tiles[-1][1], tl.int32)
+    for i in tl.static_range(len(row_tiles) - 2, -1, -1):
+        tile = tl.where(hint <= row_tiles[i][0], row_tiles[i][1], tile)
+    return tile
+
+
+@triton.jit
 def _remaining_rows(
     COUNTS,
     PROPOSALS,
@@ -151,9 +159,7 @@ def _remaining_rows(
         rank = tl.arange(0, RANK_PAD)
         hint = tl.load(RANK_COUNTS + rank, rank < RANKS, other=0) * RANKS
         owner = tl.load(OWNERS + rank, rank < RANKS, other=-1)
-        tile = tl.full((RANK_PAD,), ROW_TILES[-1][1], tl.int32)
-        for i in tl.static_range(len(ROW_TILES) - 2, -1, -1):
-            tile = tl.where(hint <= ROW_TILES[i][0], ROW_TILES[i][1], tile)
+        tile = _tile_for_token_hint(hint, ROW_TILES)
         # All ranks must agree on the gates. Every TP replica of the expert must
         # fit the added rows in its own baseline tiles, including at unequal loads.
         spare = tl.min(
@@ -179,6 +185,13 @@ def _admit(
     ROOM,
     OUT_IDS,
     OUT_WEIGHTS,
+    RANK_COUNTS,
+    OWNERS,
+    RANKS: tl.constexpr,
+    LOCAL_EXPERTS: tl.constexpr,
+    ROW_TILES: tl.constexpr,
+    TILE: tl.constexpr,
+    BINS: tl.constexpr,
     ROWS: tl.constexpr,
     WIDTH: tl.constexpr,
     BASE: tl.constexpr,
@@ -203,7 +216,31 @@ def _admit(
     first = tl.associative_scan(
         tl.where((pos == 0) | (expert != previous), pos, 0), 0, _max_position
     )
-    available = tl.load(ROOM + group * EXPERTS + expert, expert < EXPERTS, other=0)
+    if ROOM is None:
+        # The entire dispatch fits in this CTA. Count primary assignments locally
+        # and apply each candidate expert's capacity before writing the output.
+        lanes = tl.arange(0, GROUP * WIDTH_PAD)
+        token = lanes // WIDTH_PAD
+        lane = lanes % WIDTH_PAD
+        mask = (token < ROWS) & (token < tl.load(VALID)) & (lane < BASE)
+        route = tl.load(IDS + token * WIDTH + lane, mask, other=0).to(tl.int32)
+        counts = _active_histogram(route, mask & (route >= 0) & (route < EXPERTS), BINS)
+        primary = tl.gather(counts, tl.minimum(expert, BINS - 1), 0)
+        if RANKS:
+            available = tl.full((span,), 2147483647, tl.int32)
+            for r in tl.static_range(RANKS):
+                owner = tl.load(OWNERS + r)
+                hint = tl.load(RANK_COUNTS + r) * RANKS
+                tile = _tile_for_token_hint(hint, ROW_TILES)
+                room = (tile - primary % tile) % tile
+                available = tl.where(
+                    expert // LOCAL_EXPERTS == owner, tl.minimum(available, room), available
+                )
+        else:
+            available = (TILE - primary % TILE) % TILE
+        available = tl.where(expert < EXPERTS, available, 0)
+    else:
+        available = tl.load(ROOM + group * EXPERTS + expert, expert < EXPERTS, other=0)
     keep = (pos - first) < available
     # Restore token/slot order, then gather the optional mask for each output slot.
     flags = tl.sort((ordered % span) * 2 + keep.to(tl.int32)) % 2
@@ -254,7 +291,14 @@ def admit_decode_routes(
     groups = triton.cdiv(rows, group)
     out_ids = torch.empty_like(ids)
     out_weights = torch.empty_like(weights)
-    if rows:
+    if not rows:
+        return out_ids, out_weights
+    rank_counts, owners = nvls_metadata if nvls_metadata is not None else (None, None)
+    ranks = owners.numel() if owners is not None else 0
+    # Use the captured buffer size. A rank-local live-token estimate can miss remote rows.
+    single_group = groups == 1 and ranks <= 4 and width <= 16 and num_experts <= 512
+    room = None
+    if not single_group:
         counts = torch.empty((groups, num_experts), device=ids.device, dtype=torch.int32)
         proposals = torch.empty_like(counts)
         room = torch.empty_like(counts)
@@ -271,8 +315,6 @@ def admit_decode_routes(
             triton.next_power_of_2(width),
             group,
         )
-        rank_counts, owners = nvls_metadata if nvls_metadata is not None else (counts, counts)
-        ranks = owners.numel() if nvls_metadata is not None else 0
         _remaining_rows[(num_experts,)](
             counts,
             proposals,
@@ -288,19 +330,26 @@ def admit_decode_routes(
             num_experts,
             row_tile,
         )
-        _admit[(groups,)](
-            ids,
-            weights,
-            valid_tokens,
-            room,
-            out_ids,
-            out_weights,
-            rows,
-            width,
-            base_topk,
-            num_experts,
-            triton.next_power_of_2(width - base_topk),
-            triton.next_power_of_2(width),
-            group,
-        )
+    _admit[(groups,)](
+        ids,
+        weights,
+        valid_tokens,
+        room,
+        out_ids,
+        out_weights,
+        rank_counts,
+        owners,
+        ranks,
+        num_local_experts or num_experts,
+        row_tiles,
+        row_tile,
+        triton.next_power_of_2(num_experts),
+        rows,
+        width,
+        base_topk,
+        num_experts,
+        triton.next_power_of_2(width - base_topk),
+        triton.next_power_of_2(width),
+        group,
+    )
     return out_ids, out_weights
