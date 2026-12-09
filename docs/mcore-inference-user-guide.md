@@ -570,6 +570,23 @@ flowchart TD
     H --> I["Combine expert outputs for each token"]
 ```
 
+For a four-row tile, five tokens using top-2 can make ten ordinary assignments as shown below.
+Each token proposes one extra expert. T0 and T1 both propose E2, T2 proposes E1, T3 proposes
+E3, and T4 proposes E0. A dot marks a padding row and a plus marks an admitted proposal.
+
+```text
+Expert    Ordinary tile          After admission
+E0        [T0 T1 T2 T3]          [T0 T1 T2  T3]
+E1        [T0 T1 T4  .]          [T0 T1 T4 +T2]
+E2        [T2 T3 T4  .]          [T2 T3 T4 +T0]
+E3        (no tile)              (no tile)
+          10 evaluations         12 evaluations
+          3 tiles per projection  3 tiles per projection
+```
+
+T0 gets E2's final row before T1. E3 has no tile for T3, and E0 is full when T4 proposes it.
+With one live token, every distinct extra candidate is idle and the policy admits zero extras.
+
 The default applies the option to all routed layers during globally decode-only dynamic steps.
 Use `--inference-moe-decode-extra-layers` with one-based **physical model layer numbers** to
 narrow it. For example, layers 3 and 5 are selected with
