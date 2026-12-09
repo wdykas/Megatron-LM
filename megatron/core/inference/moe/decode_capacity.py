@@ -140,6 +140,7 @@ def _remaining_rows(
     COUNTS,
     PROPOSALS,
     ROOM,
+    TOTAL,
     RANK_COUNTS,
     OWNERS,
     RANKS: tl.constexpr,
@@ -168,6 +169,8 @@ def _remaining_rows(
     else:
         spare = (TILE - baseline % TILE) % TILE
     proposals = tl.load(PROPOSALS + offset, group < GROUPS, other=0)
+    if TOTAL is not None:
+        tl.store(TOTAL + expert, baseline + tl.minimum(spare, tl.sum(proposals, 0)))
     earlier = tl.cumsum(proposals) - proposals
     tl.store(ROOM + offset, tl.maximum(spare - earlier, 0), group < GROUPS)
 
@@ -185,6 +188,9 @@ def _admit(
     ROOM,
     OUT_IDS,
     OUT_WEIGHTS,
+    SORTED_IDS,
+    COUNTERS,
+    LOCAL_START,
     RANK_COUNTS,
     OWNERS,
     RANKS: tl.constexpr,
@@ -258,6 +264,11 @@ def _admit(
         0,
     )
     accepted = (route >= 0) & ((rank < BASE) | (optional != 0))
+    if SORTED_IDS is not None:
+        lid = (route - LOCAL_START).to(tl.int32)
+        local = accepted & (lid >= 0) & (lid < LOCAL_EXPERTS)
+        position = tl.atomic_add(COUNTERS + lid, 1, mask=local, sem="relaxed")
+        tl.store(SORTED_IDS + position, addr, mask=local)
     base_weight = tl.where((route >= 0) & (rank < BASE), weight, 0.0)
     added_weight = tl.where(accepted & (rank >= BASE), weight, 0.0)
     base_mass = tl.sum(tl.reshape(base_weight, (GROUP, WIDTH_PAD)), 1)
@@ -271,6 +282,38 @@ def _admit(
     tl.store(OUT_WEIGHTS + addr, normalized, mask)
 
 
+@triton.jit
+def _expert_layout(
+    TOTAL,
+    COUNTERS,
+    SORTED_IDS,
+    EXPERT_IDS,
+    PADDED,
+    LOCAL_START,
+    LOCAL: tl.constexpr,
+    PAD: tl.constexpr,
+    TILE: tl.constexpr,
+    SENTINEL: tl.constexpr,
+):
+    # Every CTA scans the local count vector. It owns the offsets, tile IDs and
+    # padding of one expert. Admission subsequently fills every real row.
+    expert = tl.program_id(0)
+    bins = tl.arange(0, PAD)
+    counts = tl.load(TOTAL + LOCAL_START + bins, bins < LOCAL, other=0)
+    padded = tl.cdiv(counts, TILE) * TILE
+    first = tl.sum(tl.where(bins < expert, padded, 0), 0)
+    count = tl.load(TOTAL + LOCAL_START + expert)
+    blocks = tl.cdiv(count, TILE)
+    tl.store(COUNTERS + expert, first)
+    if expert == LOCAL - 1:
+        tl.store(PADDED, first + blocks * TILE)
+    lane = tl.arange(0, TILE)
+    tl.store(SORTED_IDS + first + count + lane, SENTINEL, count + lane < blocks * TILE)
+    for b in range(0, blocks, 32):
+        j = b + tl.arange(0, 32)
+        tl.store(EXPERT_IDS + first // TILE + j, expert, j < blocks)
+
+
 def admit_decode_routes(
     ids,
     weights,
@@ -282,9 +325,16 @@ def admit_decode_routes(
     nvls_metadata=None,
     num_local_experts=None,
     row_tiles=(),
+    alignment_tables=None,
+    local_expert_start=0,
 ):
-    """Cap optional routes using the full dispatched batch and the baseline GEMM row tile."""
+    """Cap optional routes using the full dispatched batch and the baseline GEMM row tile.
+
+    When alignment_tables is supplied, fill the local grouped GEMM's indirection
+    tables as part of the same admission pass. The per-token route order is preserved.
+    """
     rows, width = ids.shape
+    num_local_experts = num_local_experts or num_experts
     assert 0 < base_topk < width <= num_experts and row_tile > 0
     assert ids.is_contiguous() and weights.is_contiguous() and weights.shape == ids.shape
     group = 32
@@ -292,13 +342,20 @@ def admit_decode_routes(
     out_ids = torch.empty_like(ids)
     out_weights = torch.empty_like(weights)
     if not rows:
+        if alignment_tables is not None:
+            alignment_tables[2].zero_()
         return out_ids, out_weights
     rank_counts, owners = nvls_metadata if nvls_metadata is not None else (None, None)
     ranks = owners.numel() if owners is not None else 0
     # Use the captured buffer size. A rank-local live-token estimate can miss remote rows.
     single_group = groups == 1 and ranks <= 4 and width <= 16 and num_experts <= 512
+    total = counters = sorted_ids = None
+    if alignment_tables is not None:
+        sorted_ids, expert_ids, padded = alignment_tables
+        total = torch.empty(num_experts, dtype=torch.int32, device=ids.device)
+        counters = torch.empty(num_local_experts, dtype=torch.int32, device=ids.device)
     room = None
-    if not single_group:
+    if alignment_tables is not None or not single_group:
         counts = torch.empty((groups, num_experts), device=ids.device, dtype=torch.int32)
         proposals = torch.empty_like(counts)
         room = torch.empty_like(counts)
@@ -319,16 +376,30 @@ def admit_decode_routes(
             counts,
             proposals,
             room,
+            total,
             rank_counts,
             owners,
             ranks,
             triton.next_power_of_2(max(ranks, 1)),
-            num_local_experts or num_experts,
+            num_local_experts,
             row_tiles,
             groups,
             triton.next_power_of_2(groups),
             num_experts,
             row_tile,
+        )
+    if alignment_tables is not None:
+        _expert_layout[(num_local_experts,)](
+            total,
+            counters,
+            sorted_ids,
+            expert_ids,
+            padded,
+            local_expert_start,
+            num_local_experts,
+            triton.next_power_of_2(num_local_experts),
+            row_tile,
+            rows * width,
         )
     _admit[(groups,)](
         ids,
@@ -337,10 +408,13 @@ def admit_decode_routes(
         room,
         out_ids,
         out_weights,
+        sorted_ids,
+        counters,
+        local_expert_start,
         rank_counts,
         owners,
         ranks,
-        num_local_experts or num_experts,
+        num_local_experts,
         row_tiles,
         row_tile,
         triton.next_power_of_2(num_experts),

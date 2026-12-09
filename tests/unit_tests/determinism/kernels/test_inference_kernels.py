@@ -967,6 +967,70 @@ def test_decode_capacity_single_group_matches_padded_dispatch(live):
         assert torch.equal(actual, reference[:32])
 
 
+@pytest.mark.parametrize("local_start", [0, 8])
+def test_decode_capacity_builds_local_alignment_tables_on_replay(local_start):
+    """Every admitted pair appears once on its owner and each unused tile row has a sentinel."""
+    from megatron.core.inference.moe.decode_capacity import admit_decode_routes
+    from megatron.core.inference.moe.vllm_fused_moe import _allocate_alignment_tables
+
+    seeded()
+    rows, base, width, experts, local, tile = 71, 4, 6, 16, 8, 8
+    weights, ids = torch.rand(rows, experts, device="cuda").topk(width)
+    ids[::9] = -1
+    valid = _dev_scalar(rows)
+    tables = _allocate_alignment_tables(ids.numel(), tile, local, ids.device)
+    counts = torch.tensor([4, 27, 38, 2], device="cuda", dtype=torch.int32)
+    owners = torch.tensor([0, 1, 0, 1], device="cuda", dtype=torch.int32)
+    kwargs = dict(
+        nvls_metadata=(counts, owners),
+        num_local_experts=local,
+        row_tiles=((32, 4), (128, 8), (256, 16)),
+    )
+
+    def run():
+        return admit_decode_routes(
+            ids,
+            weights,
+            base,
+            experts,
+            tile,
+            valid,
+            local_expert_start=local_start,
+            alignment_tables=tables,
+            **kwargs,
+        )
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual_ids, actual_weights = run()
+    for live in (71, 0, 1, 33, 67):
+        valid.fill_(live)
+        tables[0].fill_(-2)
+        graph.replay()
+        ref_ids, ref_weights = admit_decode_routes(
+            ids, weights, base, experts, tile, valid, **kwargs
+        )
+        assert torch.equal(actual_ids, ref_ids)
+        assert torch.equal(actual_weights, ref_weights)
+        ordinary = ids[:live, :base].reshape(-1).cpu()
+        ref = ref_ids.flatten().cpu()
+        total = tables[2].item()
+        table = tables[0][:total].cpu()
+        tile_ids = tables[1][: total // tile].cpu()
+        offset = 0
+        for expert in range(local_start, local_start + local):
+            expected = (ref == expert).nonzero().flatten()
+            used = expected.numel()
+            tiles = (int((ordinary == expert).sum()) + tile - 1) // tile
+            span = tiles * tile
+            assert torch.equal(table[offset : offset + used].sort().values, expected)
+            assert (table[offset + used : offset + span] == ids.numel()).all()
+            assert (tile_ids[offset // tile : offset // tile + tiles] == expert - local_start).all()
+            offset += span
+        assert offset == total
+
+
 def test_decode_capacity_last_expert_excludes_padded_slots():
     """The sentinel for non-routes must not consume or create capacity at the last expert."""
     from megatron.core.inference.moe.decode_capacity import admit_decode_routes

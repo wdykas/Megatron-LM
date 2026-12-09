@@ -676,6 +676,20 @@ _PARALLEL_ALIGN_CHUNK = 32
 _PARALLEL_ALIGN_NUM_WARPS = 8
 
 
+def _allocate_alignment_tables(max_pairs, block_size, num_local_experts, device):
+    """Allocate the padded local route table, its per-tile expert IDs and used length."""
+    max_sorted = max_pairs + block_size * (num_local_experts + 1)
+    max_blocks = _ceil_div(max_sorted, block_size)
+    sorted_token_ids = VllmFusedMoeBuffers.get(
+        "sorted_token_ids", (max_sorted,), torch.int32, device
+    )
+    expert_ids = VllmFusedMoeBuffers.get("expert_ids", (max_blocks,), torch.int32, device)
+    num_tokens_post_padded = VllmFusedMoeBuffers.get(
+        "num_tokens_post_padded", (1,), torch.int32, device
+    )
+    return sorted_token_ids, expert_ids, num_tokens_post_padded
+
+
 def _moe_align_block_size_parallel(
     routing_map: torch.Tensor,
     block_size: int,
@@ -693,14 +707,8 @@ def _moe_align_block_size_parallel(
     max_tokens, topk = routing_map.shape
     device = routing_map.device
     max_pairs = max_tokens * topk
-    max_sorted = max_pairs + block_size * (num_local_experts + 1)
-    max_blocks = _ceil_div(max_sorted, block_size)
-    sorted_token_ids = VllmFusedMoeBuffers.get(
-        "sorted_token_ids", (max_sorted,), torch.int32, device
-    )
-    expert_ids = VllmFusedMoeBuffers.get("expert_ids", (max_blocks,), torch.int32, device)
-    num_tokens_post_padded = VllmFusedMoeBuffers.get(
-        "num_tokens_post_padded", (1,), torch.int32, device
+    sorted_token_ids, expert_ids, num_tokens_post_padded = _allocate_alignment_tables(
+        max_pairs, block_size, num_local_experts, device
     )
     num_ctas = max(1, min(_ceil_div(max_pairs, _PARALLEL_ALIGN_CHUNK), _get_num_sms(device)))
     _parallel_align_block_size_kernel[(num_ctas,)](
@@ -1128,9 +1136,16 @@ def vllm_fused_moe(
     # FC1 and FC2 share the indirection tables, hence BLOCK_SIZE_M.
     block_m = fc1_config['BLOCK_SIZE_M']
     assert fc2_config['BLOCK_SIZE_M'] == block_m
+    tables = None
     if base_topk is not None and base_topk < topk:
         from megatron.core.inference.moe.decode_capacity import admit_decode_routes
 
+        # Each expert CTA scans its local shard's count vector to find the first row.
+        # Keep the parallel prefix-scan builder for wider shards.
+        if not batch_invariant_mode and max_tokens > 32 and num_local_experts <= 256:
+            tables = _allocate_alignment_tables(
+                routing_map.numel(), block_m, num_local_experts, routing_map.device
+            )
         routing_map, probs = admit_decode_routes(
             routing_map,
             probs,
@@ -1139,6 +1154,8 @@ def vllm_fused_moe(
             block_m,
             valid_tokens,
             nvls_metadata=nvls_metadata,
+            alignment_tables=tables,
+            local_expert_start=local_expert_start,
             num_local_experts=num_local_experts,
             row_tiles=(
                 _row_tile_schedule(num_local_experts, base_topk, N, K, hidden_states.device)
@@ -1146,20 +1163,21 @@ def vllm_fused_moe(
                 else ()
             ),
         )
-    align_args = (routing_map, block_m, num_local_experts, local_expert_start, valid_tokens)
-    # Keep the large-prefill tile family on one table builder. Switching at the
-    # pair-count cutoff also changes the padded-count pointer's alignment (the
-    # parallel builder owns a scalar; the fallback returns an offsets slice),
-    # compiling another GEMM specialization during a warmed request. Decode
-    # still uses the parallel builder, including underestimated token hints.
-    if (
-        not batch_invariant_mode
-        and block_m < 128
-        and effective_tokens * topk <= _PARALLEL_ALIGN_MAX_PAIRS
-    ):
-        tables = _moe_align_block_size_parallel(*align_args, effective_tokens * topk)
-    else:
-        tables = _moe_align_block_size_cuda_graphable(*align_args)
+    if tables is None:
+        align_args = (routing_map, block_m, num_local_experts, local_expert_start, valid_tokens)
+        # Keep the large-prefill tile family on one table builder. Switching at the
+        # pair-count cutoff also changes the padded-count pointer's alignment (the
+        # parallel builder owns a scalar; the fallback returns an offsets slice),
+        # compiling another GEMM specialization during a warmed request. Decode
+        # still uses the parallel builder, including underestimated token hints.
+        if (
+            not batch_invariant_mode
+            and block_m < 128
+            and effective_tokens * topk <= _PARALLEL_ALIGN_MAX_PAIRS
+        ):
+            tables = _moe_align_block_size_parallel(*align_args, effective_tokens * topk)
+        else:
+            tables = _moe_align_block_size_cuda_graphable(*align_args)
     sorted_token_ids, expert_ids, num_post_padded = tables
     num_valid = max_tokens * topk
 
