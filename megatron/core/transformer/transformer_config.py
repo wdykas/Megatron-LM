@@ -1674,6 +1674,12 @@ class TransformerConfig(ModelParallelConfig):
       grouped-GEMM path, allowing per-layer mixed BF16/MXFP8 policies.
     """
 
+    inference_moe_decode_extra_experts: int = 0
+    """During decode, propose this many additional experts per token for unused BF16 GEMM rows."""
+
+    inference_moe_decode_extra_layers: Optional[List[int]] = None
+    """One-based model layer numbers eligible for extra decode experts. None selects all MoEs."""
+
     moe_training_matches_inference: bool = False
     """Run the training MoE forward through generation's FlashInfer routed MXFP8 or
     per-token NVFP4 expert kernel, so training log-probs match generation bitwise.
@@ -2468,6 +2474,55 @@ class TransformerConfig(ModelParallelConfig):
                 "inference_moe_nvfp4_recipe requires transformer_impl='inference_optimized' "
                 "and an MoE model (num_moe_experts set)."
             )
+
+        if self.inference_moe_decode_extra_experts:
+            if (
+                self.transformer_impl != "inference_optimized"
+                or InferenceGroupedGemmBackend.from_config(self.inference_grouped_gemm_backend)
+                != InferenceGroupedGemmBackend.VLLM
+                or not self.bf16
+                or self.fp8
+                or self.fp4
+                or self.inference_moe_nvfp4_recipe is not None
+            ):
+                raise ValueError("Extra decode experts require inference_optimized BF16 vllm MoE.")
+            if (
+                self.num_moe_experts is None
+                or self.moe_router_topk < 2
+                or self.inference_moe_decode_extra_experts < 1
+                or self.moe_router_topk + self.inference_moe_decode_extra_experts
+                > self.num_moe_experts
+                or self.moe_router_score_function != "sigmoid"
+                or self.moe_router_num_groups
+                or self.moe_router_group_topk
+                or self.moe_enable_routing_replay
+                or self.moe_router_fusion
+                or self.moe_num_hash_layers
+                or self.batch_invariant_mode
+            ):
+                raise ValueError(
+                    "Extra decode experts require ungrouped sigmoid routing with spare candidates "
+                    "and batch-dependent routing."
+                )
+            if self.inference_moe_token_dispatcher_type == "nvls" and (
+                self.expert_model_parallel_size > 1 or self.tensor_model_parallel_size > 1
+            ):
+                raise ValueError(
+                    "Use the NCCL inference dispatcher for distributed extra decode experts."
+                )
+        if self.inference_moe_decode_extra_layers is not None:
+            if (
+                not self.inference_moe_decode_extra_experts
+                or not self.inference_moe_decode_extra_layers
+                or any(
+                    layer < 1 or layer > self.num_layers
+                    for layer in self.inference_moe_decode_extra_layers
+                )
+            ):
+                raise ValueError(
+                    "Extra decode layers require a positive extra expert count "
+                    "and one-based layer numbers in range."
+                )
 
         if self.transformer_impl == "inference_optimized" and self.num_moe_experts is not None:
             self.inference_grouped_gemm_backend = InferenceGroupedGemmBackend.from_config(

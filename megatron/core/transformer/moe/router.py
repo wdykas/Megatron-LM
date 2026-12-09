@@ -1664,7 +1664,29 @@ class InferenceTopKRouter(TopKRouter):
         input_ids: Optional[torch.Tensor] = None,
     ):
         logits = self.gating(input)
+        return self._route_inference_logits(logits, input_ids)
 
+    def _decode_capacity_proposals(self, hidden_states, real_tokens):
+        """Append disjoint candidates while preserving the checkpoint's ordinary top-k and bias."""
+        from megatron.core.inference.moe.decode_capacity import propose_decode_routes
+
+        logits = self.gating(hidden_states)
+        probs, mandatory = self._route_inference_logits(logits, None)
+        logits = logits.reshape(-1, self.config.num_moe_experts)
+        first_token = self.tp_group.rank() * logits.size(0) if self.config.sequence_parallel else 0
+        return propose_decode_routes(
+            logits,
+            mandatory.reshape(-1, self.topk),
+            probs.reshape(-1, self.topk),
+            real_tokens,
+            first_token,
+            self.config.inference_moe_decode_extra_experts,
+            self.config.moe_router_topk_scaling_factor or 1.0,
+            self.qb_beta if self.qb_beta is not None else self.expert_bias,
+            self.qb_beta is not None,
+        )
+
+    def _route_inference_logits(self, logits, input_ids):
         if self.is_hash_layer:
             logits = logits.view(-1, self.config.num_moe_experts)
             assert input_ids is not None, (
@@ -1717,6 +1739,7 @@ class InferenceTopKRouter(TopKRouter):
         padding_mask: Optional[torch.Tensor] = None,
         input_ids: Optional[torch.Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
+        decode_real_tokens: Optional[torch.Tensor] = None,
     ):
         """Simplified forward pass for inference - returns dense tensors only.
 
@@ -1724,6 +1747,7 @@ class InferenceTopKRouter(TopKRouter):
             input (torch.Tensor): Input tensor of shape [seq_length, bsz, hidden_size].
             padding_mask (torch.Tensor, optional): Not used in inference.
             input_ids (torch.Tensor, optional): Token IDs used by hash routing.
+            decode_real_tokens: Live token count on device for optional decode proposals.
 
         Returns:
             Tuple[torch.Tensor, torch.Tensor]:
@@ -1736,4 +1760,6 @@ class InferenceTopKRouter(TopKRouter):
                 input, padding_mask, input_ids, packed_seq_params=packed_seq_params
             )
 
+        if decode_real_tokens is not None:
+            return self._decode_capacity_proposals(input, decode_real_tokens)
         return self._forward(input, padding_mask, input_ids)

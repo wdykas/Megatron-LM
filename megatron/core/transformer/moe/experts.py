@@ -1926,6 +1926,12 @@ class InferenceGroupedMLP(TEGroupedMLP):
             routing_map=routing_map,
             out=NVLSAllGatherVDispatcher._get_rsv_tensor() if self._nvls_dispatcher else None,
             num_tokens_hint=InferenceAllGatherDispatcherBase._get_host_valid_tokens_estimate(),
+            base_topk=(
+                self.config.moe_router_topk
+                if self.config.inference_moe_decode_extra_experts
+                else None
+            ),
+            num_experts=self.config.num_moe_experts,
             activation_clamp_scale=self._activation_clamp_scale,
             batch_invariant_kwargs=self._batch_invariant_kwargs(),
         )

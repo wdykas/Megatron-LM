@@ -1562,6 +1562,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             moe_kwargs["input_ids"] = input_ids
         if self.is_moe_layer:
             moe_kwargs["packed_seq_params"] = packed_seq_params
+            if InferenceMode.is_active() and self.config.inference_moe_decode_extra_experts:
+                moe_kwargs.update(self.mlp.decode_capacity_kwargs(inference_context))
 
         if self.recompute_mlp:
             mlp_output_with_bias = precision_aware_checkpoint(

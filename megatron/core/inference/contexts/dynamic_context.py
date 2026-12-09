@@ -1046,11 +1046,11 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             and model_config.transformer_impl == "transformer_engine"
         )
 
-        # The FlashInfer MXFP8 token bound (inference_flashinfer_mxfp8_token_capacity) covers
-        # the tokens of all EP ranks, so it is safe only when every EP rank is decoding. The
-        # NVLS dispatcher it requires does not sync that across EP, so sync it per step.
+        # The FlashInfer MXFP8 token bound covers all EP ranks. Extra expert routes
+        # also change the width of dispatch collectives. Both require a global decode flag.
         self._sync_ep_decode_only = (
             model_config.inference_flashinfer_mxfp8_token_capacity is not None
+            or model_config.inference_moe_decode_extra_experts > 0
         )
         self._ep_decode_only = False
 
@@ -1143,7 +1143,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             )
             VllmFusedMoeBuffers.allocate_buffers(
                 max_tokens=moe_max_rows,
-                topk=model_config.moe_router_topk,
+                topk=model_config.moe_router_topk + model_config.inference_moe_decode_extra_experts,
                 # Expert weights are sharded along the FFN dim across expert-TP ranks.
                 fc1_output_size=model_config.moe_ffn_hidden_size
                 // etp_size

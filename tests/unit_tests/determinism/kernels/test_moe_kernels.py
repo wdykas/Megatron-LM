@@ -1206,6 +1206,48 @@ class TestMoEModules:
         torch.cuda.synchronize()
         moe_utils.get_moe_metrics_tracker().clear()
 
+    def test_decode_capacity_proposals_preserve_trained_routes(self):
+        """Ranking uses expert bias, while extra weights come from the unbiased scores."""
+        self._init()
+        seeded()
+        config = _moe_config(
+            num_moe_experts=32,
+            moe_router_topk=4,
+            moe_router_score_function="sigmoid",
+            moe_router_enable_expert_bias=True,
+            moe_router_topk_scaling_factor=2.5,
+            inference_moe_router_backend="triton",
+            transformer_impl="inference_optimized",
+            inference_moe_decode_extra_experts=2,
+            normalization="RMSNorm",
+        )
+        router = (
+            InferenceTopKRouter(
+                config, pg_collection=ProcessGroupCollection.use_mpu_process_groups()
+            )
+            .cuda()
+            .eval()
+        )
+        hidden = torch.randn(17, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16)
+        real = torch.tensor([13], device="cuda", dtype=torch.int32)
+        with torch.inference_mode(), InferenceMode.active():
+            router.expert_bias.uniform_(-0.1, 0.1)
+            probabilities, primary = router(hidden)
+            weights, ids = router(hidden, decode_real_tokens=real)
+            assert torch.equal(primary[:13], ids[:13, :4])
+            assert torch.equal(probabilities[:13], weights[:13, :4])
+            assert (ids[13:] == -1).all()
+            scores = router.gating(hidden).squeeze(1).float().sigmoid()
+            priority = (scores + router.expert_bias).scatter(1, primary.long(), -torch.inf)
+            torch.testing.assert_close(ids[:13, 4:], priority[:13].topk(2).indices)
+            ref = scores[:13].gather(1, ids[:13].long())
+            torch.testing.assert_close(
+                weights[:13, 4:],
+                2.5 * ref[:, 4:] / ref[:, :4].sum(1, keepdim=True),
+                atol=2e-6,
+                rtol=2e-6,
+            )
+
     @pytest.mark.parametrize(
         "num_experts,topk,scaling_factor",
         [(128, 6, 2.5), (512, 22, 5.0)],

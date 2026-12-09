@@ -826,6 +826,109 @@ def test_inference_default_unpermute_is_the_racy_path():
 # --- vLLM-derived fused MoE ---------------------------------------------------------------
 
 
+@pytest.mark.parametrize("rows,live", [(1, 1), (31, 0), (65, 61), (513, 501)])
+def test_decode_capacity_grouped_gemm(rows, live):
+    """Match a token-ordered admission oracle and the nonlinear output of the admitted experts."""
+    from megatron.core.inference.moe.decode_capacity import admit_decode_routes
+    from megatron.core.inference.moe.fused_moe import ActivationType
+    from megatron.core.inference.moe.vllm_fused_moe import _get_launch_configs, vllm_fused_moe
+
+    seeded()
+    experts, base, extra, hidden = 13, 4, 3, 64
+    scores = torch.rand(rows, experts, device="cuda")
+    weights, ids = scores.topk(base + extra)
+    ids[5::11] = -1
+    valid = _dev_scalar(live)
+    fc1, fc2 = _get_launch_configs(rows, experts, base, 128, hidden, ids.device)
+    tile = fc1["BLOCK_SIZE_M"]
+    assert tile == fc2["BLOCK_SIZE_M"]
+    expected = ids.cpu()
+    expected[live:] = -1
+    primary = expected[:, :base]
+    counts = primary[primary >= 0].bincount(minlength=experts)
+    room = (-counts) % tile
+    for row in range(live):
+        for slot in range(base, base + extra):
+            expert = expected[row, slot].item()
+            if expert >= 0:
+                if room[expert] > 0:
+                    room[expert] -= 1
+                else:
+                    expected[row, slot] = -1
+    expected = expected.cuda()
+    actual, probabilities = admit_decode_routes(ids, weights, base, experts, tile, valid)
+    assert torch.equal(actual, expected)
+    kept = weights.masked_fill(expected < 0, 0)
+    base_mass = kept[:, :base].sum(1, keepdim=True)
+    expected_probs = kept * (base_mass / kept.sum(1, keepdim=True).clamp_min(1e-20))
+    torch.testing.assert_close(probabilities, expected_probs)
+    x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
+    w1 = torch.randn(experts, 128, hidden, device="cuda", dtype=torch.bfloat16) * 0.05
+    w2 = torch.randn(experts, hidden, 128, device="cuda", dtype=torch.bfloat16) * 0.05
+    result = vllm_fused_moe(
+        x,
+        weights,
+        w1,
+        w2,
+        ActivationType.SQUARED_RELU,
+        experts,
+        0,
+        valid,
+        ids,
+        base_topk=base,
+        num_experts=experts,
+    )
+    reference = torch.zeros_like(x, dtype=torch.float32)
+    for expert in range(experts):
+        row, slot = (expected == expert).nonzero(as_tuple=True)
+        activation = (x[row].float() @ w1[expert].float().T).relu().square().bfloat16()
+        projection = activation.float() @ w2[expert].float().T
+        reference[row] += (projection * expected_probs[row, slot, None]).bfloat16().float()
+    torch.testing.assert_close(result[:live], reference[:live], rtol=0.008, atol=5e-4)
+    assert_replays_bit_exact(
+        lambda: admit_decode_routes(ids, weights, base, experts, tile, valid),
+        (),
+        backward=False,
+        what="decode capacity admission",
+    )
+
+
+def test_decode_capacity_graph_tracks_live_rows():
+    """Replay one captured route plan while the live prefix shrinks and grows."""
+    from megatron.core.inference.moe.decode_capacity import (
+        admit_decode_routes,
+        propose_decode_routes,
+    )
+
+    seeded()
+    logits = torch.randn(65, 32, device="cuda")
+    scores = logits.sigmoid()
+    weights, primary = scores.topk(4)
+    weights = weights / weights.sum(1, keepdim=True)
+    valid = _dev_scalar(65)
+
+    def run():
+        proposed, routes = propose_decode_routes(
+            logits, primary, weights, valid, 0, 2, 1.0, None, False
+        )
+        return admit_decode_routes(routes, proposed, 4, 32, 16, valid)
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ids, probabilities = run()
+    for n in (65, 1, 0, 33):
+        valid.fill_(n)
+        expected_ids, expected_probs = run()
+        graph.replay()
+        assert torch.equal(ids, expected_ids)
+        assert torch.equal(probabilities, expected_probs)
+        assert (ids[n:] == -1).all()
+        if n == 1:
+            assert (ids[0, 4:] == -1).all()
+            assert torch.equal(weights[0], probabilities[0, :4])
+
+
 def test_vllm_fused_moe_and_moe_sum_replay():
     from megatron.core.inference.moe.fused_moe import ActivationType
     from megatron.core.inference.moe.vllm_fused_moe import _moe_sum, vllm_fused_moe

@@ -1,0 +1,253 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+"""Spend the vacant rows in a grouped expert GEMM's last tile during decode."""
+
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _propose(
+    LOGITS,
+    BIAS,
+    BASE_IDS,
+    BASE_PROBS,
+    REAL,
+    IDS,
+    WEIGHTS,
+    OFFSET,
+    EXPERTS: tl.constexpr,
+    BINS: tl.constexpr,
+    BASE: tl.constexpr,
+    EXTRA: tl.constexpr,
+    BASE_PAD: tl.constexpr,
+    EXTRA_PAD: tl.constexpr,
+    SCALE: tl.constexpr,
+    BIAS_KIND: tl.constexpr,
+):
+    row = tl.program_id(0)
+    live = row + OFFSET < tl.load(REAL)
+    experts = tl.arange(0, BINS)
+    slot = tl.arange(0, BASE_PAD)
+    primary = tl.load(BASE_IDS + row * BASE + slot, slot < BASE, other=-1).to(tl.int32)
+    primary_weight = tl.load(BASE_PROBS + row * BASE + slot, slot < BASE, other=0.0)
+    logits = tl.load(LOGITS + row * EXPERTS + experts, experts < EXPERTS, other=0.0).to(tl.float32)
+    scores = tl.sigmoid(logits)
+    if BIAS_KIND == 2:
+        priority = logits - tl.load(BIAS + experts, experts < EXPERTS, other=0.0)
+    elif BIAS_KIND == 1:
+        priority = scores + tl.load(BIAS + experts, experts < EXPERTS, other=0.0)
+    else:
+        priority = scores
+    # Keep the ordinary router's actual choices and ordering, including ties.
+    # Order remaining candidates by decreasing priority, then increasing expert ID.
+    bits = priority.to(tl.uint32, bitcast=True)
+    sortable = bits ^ tl.where(bits >> 31 != 0, 0xFFFFFFFF, 0x80000000).to(tl.uint32)
+    keys = sortable.to(tl.uint64) * BINS + (BINS - 1 - experts).to(tl.uint64)
+    excluded = tl.histogram(primary, BINS) > 0
+    keys = tl.where((experts < EXPERTS) & ~excluded, keys, 0)
+    extra_slot = tl.arange(0, EXTRA_PAD)
+    best = tl.gather(tl.sort(keys, descending=True), extra_slot, 0)
+    optional = BINS - 1 - (best & (BINS - 1)).to(tl.int32)
+    base_mass = tl.sum(tl.where(slot < BASE, tl.gather(scores, tl.maximum(primary, 0), 0), 0.0))
+    optional_weight = tl.gather(scores, optional, 0) * (SCALE / (base_mass + 1.0e-20))
+    out = row * (BASE + EXTRA)
+    tl.store(IDS + out + slot, tl.where(live, primary, -1), slot < BASE)
+    tl.store(WEIGHTS + out + slot, primary_weight, slot < BASE)
+    tl.store(IDS + out + BASE + extra_slot, tl.where(live, optional, -1), extra_slot < EXTRA)
+    tl.store(WEIGHTS + out + BASE + extra_slot, optional_weight, extra_slot < EXTRA)
+
+
+def propose_decode_routes(
+    logits, ids, weights, real_tokens, first_token, extra, scale, bias, logit_bias
+):
+    """Extend ordinary sigmoid top-k while preserving original route IDs and probabilities."""
+    rows, experts = logits.shape
+    base = ids.size(1)
+    shape = (rows, base + extra)
+    routes = ids.new_empty(shape)
+    proposed_weights = weights.new_empty(shape)
+    if rows:
+        _propose[(rows,)](
+            logits.contiguous(),
+            bias if bias is not None else logits,
+            ids.contiguous(),
+            weights.contiguous(),
+            real_tokens,
+            routes,
+            proposed_weights,
+            first_token,
+            experts,
+            triton.next_power_of_2(experts),
+            base,
+            extra,
+            triton.next_power_of_2(base),
+            triton.next_power_of_2(extra),
+            scale,
+            2 if logit_bias else int(bias is not None),
+        )
+    return proposed_weights, routes
+
+
+@triton.jit
+def _count_routes(
+    IDS,
+    VALID,
+    COUNTS,
+    PROPOSALS,
+    ROWS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BASE: tl.constexpr,
+    EXPERTS: tl.constexpr,
+    BINS: tl.constexpr,
+    PAD_WIDTH: tl.constexpr,
+    GROUP: tl.constexpr,
+):
+    group = tl.program_id(0)
+    pos = tl.arange(0, GROUP * PAD_WIDTH)
+    row = group * GROUP + pos // PAD_WIDTH
+    slot = pos % PAD_WIDTH
+    live = (row < ROWS) & (row < tl.load(VALID)) & (slot < WIDTH)
+    expert = tl.load(IDS + row * WIDTH + slot, live, other=-1).to(tl.int32)
+    # tl.histogram ignores values outside [0, BINS), including the -1 padding ID.
+    mandatory = tl.histogram(tl.where(slot < BASE, expert, -1), BINS)
+    proposed = tl.histogram(tl.where(slot >= BASE, expert, -1), BINS)
+    index = tl.arange(0, BINS)
+    tl.store(COUNTS + group * EXPERTS + index, mandatory, index < EXPERTS)
+    tl.store(PROPOSALS + group * EXPERTS + index, proposed, index < EXPERTS)
+
+
+@triton.jit
+def _remaining_rows(
+    COUNTS,
+    PROPOSALS,
+    ROOM,
+    GROUPS: tl.constexpr,
+    PAD: tl.constexpr,
+    EXPERTS: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    expert = tl.program_id(0)
+    group = tl.arange(0, PAD)
+    offset = group * EXPERTS + expert
+    baseline = tl.sum(tl.load(COUNTS + offset, group < GROUPS, other=0))
+    spare = (TILE - baseline % TILE) % TILE
+    proposals = tl.load(PROPOSALS + offset, group < GROUPS, other=0)
+    earlier = tl.cumsum(proposals) - proposals
+    tl.store(ROOM + offset, tl.maximum(spare - earlier, 0), group < GROUPS)
+
+
+@triton.jit
+def _max_position(left, right):
+    return tl.maximum(left, right)
+
+
+@triton.jit
+def _admit(
+    IDS,
+    WEIGHTS,
+    VALID,
+    ROOM,
+    OUT_IDS,
+    OUT_WEIGHTS,
+    ROWS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BASE: tl.constexpr,
+    EXPERTS: tl.constexpr,
+    EXTRA_PAD: tl.constexpr,
+    WIDTH_PAD: tl.constexpr,
+    GROUP: tl.constexpr,
+):
+    group = tl.program_id(0)
+    pos = tl.arange(0, GROUP * EXTRA_PAD)
+    row = group * GROUP + pos // EXTRA_PAD
+    slot = BASE + pos % EXTRA_PAD
+    live = (row < ROWS) & (row < tl.load(VALID)) & (slot < WIDTH)
+    ids = tl.load(IDS + row * WIDTH + slot, live, other=-1).to(tl.int32)
+    expert = tl.where((ids >= 0) & (ids < EXPERTS), ids, EXPERTS)
+    span: tl.constexpr = GROUP * EXTRA_PAD
+    # Sorting (expert, original position) makes oversubscribed rows first-come,
+    # even across groups, without atomic races or data-dependent output shapes.
+    ordered = tl.sort(expert * span + pos)
+    expert = ordered // span
+    previous = tl.gather(expert, tl.maximum(pos - 1, 0), 0)
+    first = tl.associative_scan(
+        tl.where((pos == 0) | (expert != previous), pos, 0), 0, _max_position
+    )
+    available = tl.load(ROOM + group * EXPERTS + expert, expert < EXPERTS, other=0)
+    keep = (pos - first) < available
+    # Restore token/slot order, then gather the optional mask for each output slot.
+    flags = tl.sort((ordered % span) * 2 + keep.to(tl.int32)) % 2
+    lanes = tl.arange(0, GROUP * WIDTH_PAD)
+    token = group * GROUP + lanes // WIDTH_PAD
+    rank = lanes % WIDTH_PAD
+    addr = token * WIDTH + rank
+    mask = (token < ROWS) & (rank < WIDTH)
+    active = mask & (token < tl.load(VALID))
+    route = tl.load(IDS + addr, active, other=-1)
+    weight = tl.load(WEIGHTS + addr, active, other=0.0)
+    optional = tl.gather(
+        flags,
+        (lanes // WIDTH_PAD) * EXTRA_PAD + tl.minimum(tl.maximum(rank - BASE, 0), EXTRA_PAD - 1),
+        0,
+    )
+    accepted = (route >= 0) & ((rank < BASE) | (optional != 0))
+    base_weight = tl.where((route >= 0) & (rank < BASE), weight, 0.0)
+    added_weight = tl.where(accepted & (rank >= BASE), weight, 0.0)
+    base_mass = tl.sum(tl.reshape(base_weight, (GROUP, WIDTH_PAD)), 1)
+    extra_mass = tl.sum(tl.reshape(added_weight, (GROUP, WIDTH_PAD)), 1)
+    scale = tl.where(extra_mass > 0, base_mass / tl.maximum(base_mass + extra_mass, 1.0e-20), 1.0)
+    normalized = tl.reshape(
+        tl.reshape(base_weight + added_weight, (GROUP, WIDTH_PAD)) * scale[:, None],
+        (GROUP * WIDTH_PAD,),
+    )
+    tl.store(OUT_IDS + addr, tl.where(accepted, route, -1), mask)
+    tl.store(OUT_WEIGHTS + addr, normalized, mask)
+
+
+def admit_decode_routes(ids, weights, base_topk, num_experts, row_tile, valid_tokens):
+    """Cap optional routes using the full dispatched batch and the baseline GEMM row tile."""
+    rows, width = ids.shape
+    assert 0 < base_topk < width <= num_experts and row_tile > 0
+    assert ids.is_contiguous() and weights.is_contiguous() and weights.shape == ids.shape
+    group = 32
+    groups = triton.cdiv(rows, group)
+    out_ids = torch.empty_like(ids)
+    out_weights = torch.empty_like(weights)
+    if rows:
+        counts = torch.empty((groups, num_experts), device=ids.device, dtype=torch.int32)
+        proposals = torch.empty_like(counts)
+        room = torch.empty_like(counts)
+        _count_routes[(groups,)](
+            ids,
+            valid_tokens,
+            counts,
+            proposals,
+            rows,
+            width,
+            base_topk,
+            num_experts,
+            triton.next_power_of_2(num_experts),
+            triton.next_power_of_2(width),
+            group,
+        )
+        _remaining_rows[(num_experts,)](
+            counts, proposals, room, groups, triton.next_power_of_2(groups), num_experts, row_tile
+        )
+        _admit[(groups,)](
+            ids,
+            weights,
+            valid_tokens,
+            room,
+            out_ids,
+            out_weights,
+            rows,
+            width,
+            base_topk,
+            num_experts,
+            triton.next_power_of_2(width - base_topk),
+            triton.next_power_of_2(width),
+            group,
+        )
+    return out_ids, out_weights

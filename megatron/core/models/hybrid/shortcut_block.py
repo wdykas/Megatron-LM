@@ -280,6 +280,7 @@ class ShortcutMoEBlock(MegatronModule):
         padding_mask=None,
         packed_seq_params=None,
         recompute_context: ResidualStreamRecomputeContext | None = None,
+        decode_real_tokens=None,
     ):
         """Run shortcut normalization, routing, and dispatch preprocessing."""
         if recompute_context is not None:
@@ -299,8 +300,11 @@ class ShortcutMoEBlock(MegatronModule):
         shortcut_input, padding_mask, _, _ = self.moe_layer._maybe_unflatten_for_moe(
             shortcut_input, padding_mask, input_ids=None, packed_seq_params=packed_seq_params
         )
+        route_kwargs = (
+            {"decode_real_tokens": decode_real_tokens} if decode_real_tokens is not None else {}
+        )
         probs, routing_map = self.moe_layer.mlp.route(
-            shortcut_input, padding_mask, packed_seq_params=packed_seq_params
+            shortcut_input, padding_mask, packed_seq_params=packed_seq_params, **route_kwargs
         )
         return self.moe_layer.mlp.preprocess(
             shortcut_input, probs, routing_map, padding_mask, packed_seq_params=packed_seq_params
@@ -519,7 +523,11 @@ class ShortcutMoEBlock(MegatronModule):
         shortcut_stream = self._get_moe_overlap_stream()
         with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
             shortcut_hidden = self._read_shortcut_hidden(shortcut_hidden, recompute_context=None)
+            capacity_kwargs = {}
+            if InferenceMode.is_active() and self.config.inference_moe_decode_extra_experts:
+                capacity_kwargs = self.moe_layer.mlp.decode_capacity_kwargs(inference_context)
             route_input, route_probs = self._moe_router_preprocess(
+                **capacity_kwargs,
                 shortcut_hidden=shortcut_hidden,
                 padding_mask=padding_mask,
                 packed_seq_params=packed_seq_params,
@@ -659,7 +667,11 @@ class ShortcutMoEBlock(MegatronModule):
             moe_hidden_states = self._read_shortcut_hidden(
                 moe_hidden_states, recompute_context=attn_recompute_context
             )
+            capacity_kwargs = {}
+            if InferenceMode.is_active() and self.config.inference_moe_decode_extra_experts:
+                capacity_kwargs = self.moe_layer.mlp.decode_capacity_kwargs(inference_context)
             route_input, route_probs = self._moe_router_preprocess(
+                **capacity_kwargs,
                 shortcut_hidden=moe_hidden_states,
                 padding_mask=moe_padding_mask,
                 packed_seq_params=moe_packed_seq_params,

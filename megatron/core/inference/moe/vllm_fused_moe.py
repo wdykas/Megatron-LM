@@ -1033,6 +1033,8 @@ def vllm_fused_moe(
     num_tokens_hint: Optional[int] = None,
     activation_clamp_scale: Optional[float] = None,
     batch_invariant_kwargs: Optional[EPInvariantCombineArgs] = None,
+    base_topk: Optional[int] = None,
+    num_experts: Optional[int] = None,
 ) -> torch.Tensor:
     """Fused MoE using the vLLM Triton grouped-GEMM kernel (BF16).
 
@@ -1060,6 +1062,8 @@ def vllm_fused_moe(
             squared-ReLU pre-activation is soft-clamped with ``s * tanh(x / s)`` before
             the square, bounding the activation output by ``s ** 2``. Only supported for
             SQUARED_RELU; the gated SiTU-GLU form of the clamp is not implemented here.
+        base_topk: Ordinary route width. Wider maps carry additional decode proposals.
+        num_experts: Global expert count used for admission after the dispatcher all-gather.
         batch_invariant_kwargs: ``moe_ep_invariant_combine`` (batch-invariant mode) only;
             when set, each token is summed over this rank's subtree of the EP-invariant
             combine tree instead of in top-k order (see ``EPInvariantCombineArgs``).
@@ -1102,12 +1106,18 @@ def vllm_fused_moe(
         fc2_config = fc1_config
     else:
         fc1_config, fc2_config = _get_launch_configs(
-            effective_tokens, num_local_experts, topk, N, K, hidden_states.device
+            effective_tokens, num_local_experts, base_topk or topk, N, K, hidden_states.device
         )
 
     # FC1 and FC2 share the indirection tables, hence BLOCK_SIZE_M.
     block_m = fc1_config['BLOCK_SIZE_M']
     assert fc2_config['BLOCK_SIZE_M'] == block_m
+    if base_topk is not None and base_topk < topk:
+        from megatron.core.inference.moe.decode_capacity import admit_decode_routes
+
+        routing_map, probs = admit_decode_routes(
+            routing_map, probs, base_topk, num_experts, block_m, valid_tokens
+        )
     align_args = (routing_map, block_m, num_local_experts, local_expert_start, valid_tokens)
     # Keep the large-prefill tile family on one table builder. Switching at the
     # pair-count cutoff also changes the padded-count pointer's alignment (the
@@ -1130,7 +1140,7 @@ def vllm_fused_moe(
     # makes each CTA stride over additional tiles — correct but with reduced
     # parallelism on rare prefill spikes.  EM hint = effective_tokens*topk +
     # BLOCK_SIZE_M*num_local_experts upper-bounds the per-expert padding.
-    em_hint = effective_tokens * topk + block_m * num_local_experts
+    em_hint = effective_tokens * (base_topk or topk) + block_m * num_local_experts
     num_pid_m_hint = _ceil_div(em_hint, block_m)
     num_pid_n_fc1 = _ceil_div(N, fc1_config['BLOCK_SIZE_N'])
     num_pid_n_fc2 = _ceil_div(K, fc2_config['BLOCK_SIZE_N'])

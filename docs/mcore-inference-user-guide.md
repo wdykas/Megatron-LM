@@ -540,6 +540,37 @@ Requires FlashInfer >= 0.7.2, with `ActivationType.ClampedRelu2` and
 `clamped_relu2_limit` support. This path does not support
 `inference_flashinfer_mxfp8_token_capacity` or `batch_invariant_mode`.
 
+#### Using spare grouped-GEMM rows during decode
+
+To use the next choices of a trained sigmoid MoE router, add the following flags to the
+existing checkpoint's dynamic generation or server command:
+
+```sh
+--transformer-impl inference_optimized --bf16 \
+--inference-grouped-gemm-backend vllm --inference-moe-token-dispatcher-type nccl \
+--inference-moe-decode-extra-experts 2
+```
+
+Keep the checkpoint's ordinary `--moe-router-topk`. Each extra assignment evaluates another
+trained expert, including its nonlinear activation. If an expert has 45 assignments and both
+projections use 64-row tiles, it can accept 19 more. An idle expert has zero capacity. When
+multiple tokens compete for the last available rows, dispatch order breaks the tie. Admitted
+weights come from the checkpoint's sigmoid scores and share its original total routing mass.
+
+The default applies the option to all routed layers during globally decode-only dynamic steps.
+Use `--inference-moe-decode-extra-layers` with one-based **physical model layer numbers** to
+narrow it. For example, layers 3 and 5 are selected with
+`--inference-moe-decode-extra-layers 3 5`. The Python equivalents are the
+`TransformerConfig` fields `inference_moe_decode_extra_experts` and
+`inference_moe_decode_extra_layers`. Start a fresh engine when changing these settings so its
+buffers and CUDA graphs are built for the requested route width.
+
+The implementation uses the BF16 vLLM-style Triton backend included in Megatron. Distributed
+expert dispatch uses NCCL. Ordinary prefill, mixed steps, and training use the checkpoint's
+original routing. The extra choices depend on the other tokens in the batch, so the feature
+requires batch-invariant mode to be off. The tile budget applies to FC1 and FC2. Routing,
+dispatch traffic, activation and final reduction can still affect end-to-end latency.
+
 ### Reading Results
 
 `generate` returns `DynamicInferenceRequest` objects. The most commonly used fields are:

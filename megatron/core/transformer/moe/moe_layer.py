@@ -574,6 +574,19 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
             self._delayed_wgrad_event = torch.cuda.Event()
             self._delayed_wgrad_stream = torch.cuda.Stream(device="cuda")
 
+    def decode_capacity_kwargs(self, inference_context):
+        """Use the live-row GPU scalar only on globally decode-only dynamic steps."""
+        layers = self.config.inference_moe_decode_extra_layers
+        if (
+            inference_context is not None
+            and inference_context.is_dynamic_batching()
+            and inference_context.is_ep_decode_only()
+            and not self.is_mtp_layer
+            and (layers is None or self.layer_number in layers)
+        ):
+            return {"decode_real_tokens": inference_context.gpu_view.real_token_count}
+        return {}
+
     @maybe_skip_or_early_return_by_te_cuda_graph("route")
     def route(
         self,
@@ -582,6 +595,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         input_ids: Optional[torch.Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
         replay_topk_idx: Optional[torch.Tensor] = None,
+        decode_real_tokens: Optional[torch.Tensor] = None,
     ):
         """Compute token routing for preprocessing.
 
@@ -602,6 +616,11 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 padding_mask,
                 input_ids=input_ids,
                 packed_seq_params=packed_seq_params,
+                **(
+                    {"decode_real_tokens": decode_real_tokens}
+                    if decode_real_tokens is not None
+                    else {}
+                ),
             )
         return probs, routing_map
 
@@ -784,6 +803,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         input_ids: Optional[torch.Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
         replay_topk_idx: Optional[torch.Tensor] = None,
+        decode_real_tokens: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Forward pass for the MoE layer.
 
@@ -860,6 +880,11 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                         input_ids,
                         packed_seq_params=packed_seq_params,
                         replay_topk_idx=replay_topk_idx,
+                        **(
+                            {"decode_real_tokens": decode_real_tokens}
+                            if decode_real_tokens is not None
+                            else {}
+                        ),
                     )
                     hidden_states, probs = self.preprocess(
                         layer_input,
