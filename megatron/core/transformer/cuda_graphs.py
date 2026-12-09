@@ -2280,6 +2280,9 @@ class CudaGraphManager(torch.nn.Module, metaclass=ThreadScopedMeta):
                 cache_key = (batch_size, inference_context.is_decode_only())
             else:
                 cache_key = inference_context.padded_batch_dimensions
+                graph_set = inference_context.cuda_graph_set
+                if graph_set is not None:
+                    cache_key = (cache_key, graph_set)
         is_in_checkpoint_fwd = is_checkpointing()
         if HAVE_TE_GRAPHS:
             is_in_checkpoint_fwd = is_in_checkpoint_fwd or is_fp8_activation_recompute_enabled()

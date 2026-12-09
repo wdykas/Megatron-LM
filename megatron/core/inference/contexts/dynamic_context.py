@@ -1103,6 +1103,11 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             inference_config.use_cuda_graphs_for_non_decode_steps
             and not (force_disable_non_decode_cuda_graphs)
         )
+        # The set of captured CUDA graphs that steps replay. None is the default set.
+        # Graphs captured while a set is selected belong to that set. Several sets can
+        # exist, for example one per SM partition, because a graph runs on the SMs of the
+        # stream it was captured on.
+        self.cuda_graph_set = None
 
         # CUDA graph token budget for prefill/mixed graphs. Decode graphs are always
         # capped at max_requests * (num_speculative_tokens + 1) inside the helper. By
