@@ -333,6 +333,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
     _symm_agv_hidden: Optional[dict] = None  # {"tensor": ..., "handle": ...}
     _symm_agv_routing: Optional[dict] = None
     _symm_agv_probs: Optional[dict] = None
+    _decode_capacity_owners: Optional[torch.Tensor] = None
     _symm_rsv: Optional[dict] = None
     # moe_ep_invariant_combine: the RSV combine finishes the EP-invariant combine tree.
     _ep_invariant_combine: bool = False
@@ -386,6 +387,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         cls._symm_rsv = None
         cls._ep_invariant_combine = False
         cls._symm_metadata = None
+        cls._decode_capacity_owners = None
         cls._real_token_count_tensor = None
 
     @classmethod
@@ -396,6 +398,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         hidden_size: int,
         tp_ep_group: torch.distributed.ProcessGroup,
         ep_invariant_combine: bool = False,
+        decode_capacity_ep_rank: Optional[int] = None,
     ) -> None:
         """Allocate all symmetric buffers and initialize class-level metadata.
 
@@ -406,7 +409,8 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         Args:
             per_rank_worst_case_token_count: Max tokens this rank can contribute,
                 computed by the context as round_up_tokens(max_tokens) // tp_size.
-            topk: MoE router top-k value.
+            topk: Maximum packed route width, including optional decode proposals.
+            decode_capacity_ep_rank: Owner of this rank's expert shard when extra routes are used.
             hidden_size: Model hidden dimension.
             tp_ep_group: Expert tensor and model parallel process group (the EP
                 group when expert tensor parallelism is 1).
@@ -475,9 +479,24 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
                 f"Use inference_moe_token_dispatcher_type='nccl' on non-NVLS systems."
             )
 
+        # Group ordering can interleave expert-TP replicas. Record their expert shard once
+        # so admission can use each owner's actual launch geometry with uneven rank loads.
+        cls._decode_capacity_owners = None
+        if decode_capacity_ep_rank is not None and tp_ep_size > 1:
+            owner = torch.tensor([decode_capacity_ep_rank], device=device, dtype=torch.int32)
+            cls._decode_capacity_owners = owner.new_empty(tp_ep_size)
+            dist.all_gather_into_tensor(cls._decode_capacity_owners, owner, group=tp_ep_group)
+
         # Initialise step-metadata tensor and wire base class valid_tokens pointer.
         cls._step_metadata = torch.zeros(3, dtype=torch.int32, device=device)
         InferenceAllGatherDispatcherBase._valid_tokens_tensor = cls._step_metadata[0:1]
+
+    @classmethod
+    def decode_capacity_metadata(cls):
+        """Per-rank token counts already multicast by NVLS and their expert shard owners."""
+        if cls._decode_capacity_owners is None:
+            return None
+        return cls._symm_metadata["tensor"], cls._decode_capacity_owners
 
     def update_metadata(self, local_tokens: int) -> None:
         """Per-step metadata update; invoked from the first instance's token_dispatch.
@@ -615,10 +634,18 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         rank_token_offset = self._rank_token_offset()
         ep_max_tokens = self._ep_max_tokens()
 
+        # Routes are packed at this layer's actual width. A prefix view uses the same
+        # multicast base address for ordinary prefill/layers and widened decode layers.
+        topk = probs.shape[1]
+        routing_out, probs_out = agv_r["tensor"], agv_p["tensor"]
+        if topk != routing_out.size(1):
+            route_elements = global_max * topk
+            routing_out = routing_out.view(-1)[:route_elements].view(global_max, topk)
+            probs_out = probs_out.view(-1)[:route_elements].view(global_max, topk)
         multimem_all_gatherv_3tensor(
             agv_h["tensor"],
-            agv_r["tensor"],
-            agv_p["tensor"],
+            routing_out,
+            probs_out,
             hidden_states,
             self.routing_map,
             probs,
@@ -630,10 +657,9 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
             per_rank_max_tokens=per_rank_max,
         )
 
-        topk = probs.shape[1]
         hidden_dim = hidden_states.shape[1]
-        self.routing_map = agv_r["tensor"].view(global_max, topk)
-        probs = agv_p["tensor"].view(global_max, topk)
+        self.routing_map = routing_out
+        probs = probs_out
         hidden_states = agv_h["tensor"].view(global_max, hidden_dim)
         return hidden_states, probs
 

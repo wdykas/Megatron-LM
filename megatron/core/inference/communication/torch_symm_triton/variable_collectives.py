@@ -38,7 +38,7 @@ except ImportError:
 
 from .barrier import symm_mem_sync
 from .kernel_config import SYMM_MEM_KERNEL_CONFIG
-from .multimem_asm import ld_64, ld_128, st_64, st_128
+from .multimem_asm import ld_64, ld_128, st_32, st_64, st_128
 from .utils import is_device_nvls_capable, sync_threads
 
 
@@ -350,6 +350,29 @@ def multimem_reduce_scatter_v(
 
 
 @triton.jit
+def _multicast_copy(
+    local, multicast, local_offsets, global_offsets, offset_bytes, mask, bits: tl.constexpr
+):
+    if bits == 32:
+        src = local.to(tl.pointer_type(tl.uint32)) + local_offsets
+        dst = multicast.to(tl.pointer_type(tl.uint32)) + offset_bytes // 4 + global_offsets
+        st_32(dst, tl.load(src, mask=mask, other=0), mask=mask, multicast_op=True)
+    else:
+        src = local.to(tl.pointer_type(tl.uint64)) + local_offsets * (bits // 64)
+        dst = (
+            multicast.to(tl.pointer_type(tl.uint64))
+            + offset_bytes // 8
+            + global_offsets * (bits // 64)
+        )
+        if bits == 128:
+            x, y, z, w = ld_128(src, mask=mask, multicast_op=False)
+            st_128(dst, x, y, z, w, mask=mask, multicast_op=True)
+        else:
+            x, y = ld_64(src, mask=mask)
+            st_64(dst, x, y, mask=mask, multicast_op=True)
+
+
+@triton.jit
 def _multimem_all_gatherv_3tensor_kernel(
     local_ptr_0,
     multicast_ptr_0,
@@ -407,7 +430,7 @@ def _multimem_all_gatherv_3tensor_kernel(
         HIDDEN_SIZE_0/1/2: hidden dimension (elements per token row) for each tensor (constexpr).
         BLOCK_SIZE: threads per block — max of the three per-tensor block sizes (constexpr).
         NUMEL_PER_THREAD_0/1/2: elements per thread per load/store for each tensor (constexpr).
-        BITS_0/1/2: load/store width in bits (128 or 64) for each tensor (constexpr).
+        BITS_0/1/2: load/store width in bits (128, 64 or 32) for each tensor (constexpr).
         RANK: this rank's index (constexpr).
         WORLD_SIZE: total number of ranks (constexpr).
     """
@@ -436,72 +459,45 @@ def _multimem_all_gatherv_3tensor_kernel(
             #                                       that fall past the end of the row
             mask = channel_offset + tid < numel_per_token_0
             global_offsets = rank_token_offset * numel_per_token_0 + local_offsets
-            if BITS_0 == 128:
-                multicast_ptrs = (
-                    multicast_ptr_0.to(tl.pointer_type(tl.uint64))
-                    + output_byte_offset_0 // 8
-                    + global_offsets * 2
-                )
-                local_ptrs = local_ptr_0.to(tl.pointer_type(tl.uint64)) + local_offsets * 2
-                x, y, z, w = ld_128(local_ptrs, mask=mask, multicast_op=False)
-                st_128(multicast_ptrs, x, y, z, w, mask=mask, multicast_op=True)
-            else:
-                multicast_ptrs = (
-                    multicast_ptr_0.to(tl.pointer_type(tl.uint64))
-                    + output_byte_offset_0 // 8
-                    + global_offsets
-                )
-                local_ptrs = local_ptr_0.to(tl.pointer_type(tl.uint64)) + local_offsets
-                x, y = ld_64(local_ptrs, mask=mask)
-                st_64(multicast_ptrs, x, y, mask=mask, multicast_op=True)
+            _multicast_copy(
+                local_ptr_0,
+                multicast_ptr_0,
+                local_offsets,
+                global_offsets,
+                output_byte_offset_0,
+                mask,
+                BITS_0,
+            )
 
         # --- Tensor 1 ---
         for channel_offset in range(0, numel_per_token_1, BLOCK_SIZE):
             local_offsets = token_offset * numel_per_token_1 + channel_offset + tid
             mask = channel_offset + tid < numel_per_token_1
             global_offsets = rank_token_offset * numel_per_token_1 + local_offsets
-            if BITS_1 == 128:
-                multicast_ptrs = (
-                    multicast_ptr_1.to(tl.pointer_type(tl.uint64))
-                    + output_byte_offset_1 // 8
-                    + global_offsets * 2
-                )
-                local_ptrs = local_ptr_1.to(tl.pointer_type(tl.uint64)) + local_offsets * 2
-                x, y, z, w = ld_128(local_ptrs, mask=mask, multicast_op=False)
-                st_128(multicast_ptrs, x, y, z, w, mask=mask, multicast_op=True)
-            else:
-                multicast_ptrs = (
-                    multicast_ptr_1.to(tl.pointer_type(tl.uint64))
-                    + output_byte_offset_1 // 8
-                    + global_offsets
-                )
-                local_ptrs = local_ptr_1.to(tl.pointer_type(tl.uint64)) + local_offsets
-                x, y = ld_64(local_ptrs, mask=mask)
-                st_64(multicast_ptrs, x, y, mask=mask, multicast_op=True)
+            _multicast_copy(
+                local_ptr_1,
+                multicast_ptr_1,
+                local_offsets,
+                global_offsets,
+                output_byte_offset_1,
+                mask,
+                BITS_1,
+            )
 
         # --- Tensor 2 ---
         for channel_offset in range(0, numel_per_token_2, BLOCK_SIZE):
             local_offsets = token_offset * numel_per_token_2 + channel_offset + tid
             mask = channel_offset + tid < numel_per_token_2
             global_offsets = rank_token_offset * numel_per_token_2 + local_offsets
-            if BITS_2 == 128:
-                multicast_ptrs = (
-                    multicast_ptr_2.to(tl.pointer_type(tl.uint64))
-                    + output_byte_offset_2 // 8
-                    + global_offsets * 2
-                )
-                local_ptrs = local_ptr_2.to(tl.pointer_type(tl.uint64)) + local_offsets * 2
-                x, y, z, w = ld_128(local_ptrs, mask=mask, multicast_op=False)
-                st_128(multicast_ptrs, x, y, z, w, mask=mask, multicast_op=True)
-            else:
-                multicast_ptrs = (
-                    multicast_ptr_2.to(tl.pointer_type(tl.uint64))
-                    + output_byte_offset_2 // 8
-                    + global_offsets
-                )
-                local_ptrs = local_ptr_2.to(tl.pointer_type(tl.uint64)) + local_offsets
-                x, y = ld_64(local_ptrs, mask=mask)
-                st_64(multicast_ptrs, x, y, mask=mask, multicast_op=True)
+            _multicast_copy(
+                local_ptr_2,
+                multicast_ptr_2,
+                local_offsets,
+                global_offsets,
+                output_byte_offset_2,
+                mask,
+                BITS_2,
+            )
 
     sync_threads()
     symm_mem_sync(
@@ -645,7 +641,7 @@ def multimem_all_gatherv_3tensor(
 
     All three input tensors must share the same local_tokens dimension (i.e. the same
     number of token rows per rank). Each tensor may have a different hidden_size and dtype.
-    The 128-bit or 64-bit NVLS path is selected independently per tensor based on row
+    The 128-, 64- or 32-bit NVLS path is selected independently per tensor based on row
     alignment.
 
     The barrier at the end of the kernel uses signal_pad_ptrs from symm_mem_hdl_0. Since
@@ -714,11 +710,11 @@ def multimem_all_gatherv_3tensor(
     def _tensor_params(inp):
         hidden_size = inp.shape[1]
         row_bytes = hidden_size * inp.element_size()
-        assert row_bytes % 8 == 0, (
+        assert row_bytes % 4 == 0, (
             f"Row size ({hidden_size} elements × {inp.element_size()} bytes) = "
-            f"{row_bytes} bytes is not 8-byte aligned; cannot use NVLS."
+            f"{row_bytes} bytes is not 4-byte aligned; cannot use NVLS."
         )
-        bits = 128 if row_bytes % 16 == 0 else 64
+        bits = 128 if row_bytes % 16 == 0 else (64 if row_bytes % 8 == 0 else 32)
         numel_per_thread = bits // (inp.element_size() * 8)
         numel_per_token = (hidden_size + numel_per_thread - 1) // numel_per_thread
         block_size = min(triton.next_power_of_2(numel_per_token), MAX_BLOCK_SIZE)

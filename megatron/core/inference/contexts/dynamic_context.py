@@ -1118,7 +1118,12 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             moe_hidden_size = model_config.moe_latent_size or model_config.hidden_size
             NVLSAllGatherVDispatcher.allocate_buffers(
                 per_rank_worst_case_token_count=self.round_up_tokens(self.max_tokens) // tp_size,
-                topk=model_config.moe_router_topk,
+                topk=model_config.moe_router_topk + model_config.inference_moe_decode_extra_experts,
+                decode_capacity_ep_rank=(
+                    get_pg_rank(self.expert_model_parallel_group)
+                    if model_config.inference_moe_decode_extra_experts
+                    else None
+                ),
                 hidden_size=moe_hidden_size,
                 tp_ep_group=self.expert_tensor_and_model_parallel_group,
                 ep_invariant_combine=model_config.moe_ep_invariant_combine,

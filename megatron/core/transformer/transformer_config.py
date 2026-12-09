@@ -2504,12 +2504,6 @@ class TransformerConfig(ModelParallelConfig):
                     "Extra decode experts require ungrouped sigmoid routing with spare candidates "
                     "and batch-dependent routing."
                 )
-            if self.inference_moe_token_dispatcher_type == "nvls" and (
-                self.expert_model_parallel_size > 1 or self.tensor_model_parallel_size > 1
-            ):
-                raise ValueError(
-                    "Use the NCCL inference dispatcher for distributed extra decode experts."
-                )
         if self.inference_moe_decode_extra_layers is not None:
             if (
                 not self.inference_moe_decode_extra_experts

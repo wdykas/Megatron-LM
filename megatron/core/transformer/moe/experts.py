@@ -1932,6 +1932,11 @@ class InferenceGroupedMLP(TEGroupedMLP):
                 else None
             ),
             num_experts=self.config.num_moe_experts,
+            nvls_metadata=(
+                NVLSAllGatherVDispatcher.decode_capacity_metadata()
+                if self._nvls_dispatcher and routing_map.size(1) > self.config.moe_router_topk
+                else None
+            ),
             activation_clamp_scale=self._activation_clamp_scale,
             batch_invariant_kwargs=self._batch_invariant_kwargs(),
         )

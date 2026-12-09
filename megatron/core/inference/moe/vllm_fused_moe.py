@@ -9,6 +9,7 @@ CUDA-graph compatible: all indirection table construction happens on-device
 via Triton kernels with fixed-size buffers and valid_tokens gating.
 """
 
+from functools import lru_cache
 from typing import Optional
 from unittest.mock import MagicMock
 
@@ -51,6 +52,10 @@ from megatron.core.transformer.moe.ep_invariant_combine import (
 # ---------------------------------------------------------------------------
 
 
+# Each inclusive upper bound selects the ordinary row tile used by both projections.
+_DEFAULT_ROW_TILES = ((32, 16), (96, 32), (512, 64), (2**31 - 1, 128))
+
+
 def _get_default_config(M: int, E: int, top_k: int) -> dict:
     """Pick BLOCK_SIZE_*, GROUP_SIZE_M, num_warps, num_stages from M, E, top_k.
 
@@ -69,14 +74,7 @@ def _get_default_config(M: int, E: int, top_k: int) -> dict:
          per expert, so small M-tiles minimize wasted rows.
     """
     # BLOCK_SIZE_M: shrink at small M to limit per-expert padding waste.
-    if M <= 32:
-        block_m = 16
-    elif M <= 96:
-        block_m = 32
-    elif M <= 512:
-        block_m = 64
-    else:
-        block_m = 128
+    block_m = next(tile for upper, tile in _DEFAULT_ROW_TILES if M <= upper)
 
     # BLOCK_SIZE_N: small M is memory-bound on weights, narrow N keeps weight
     # traffic in check; large M has enough FMAs per weight load for wider N.
@@ -133,6 +131,22 @@ def _get_launch_configs(
             return dict(fc1_config), dict(fc2_config)
     config = _get_default_config(M=M, E=num_local_experts, top_k=top_k)
     return config, dict(config)
+
+
+@lru_cache(maxsize=None)
+def _row_tile_schedule(num_local_experts, topk, n, k, device):
+    """Inclusive hint limits and row tiles from the same selector that launches FC1/FC2."""
+    tuned = TUNED_CONFIGS.get((_get_device_capability(device), num_local_experts, n, k, topk), ())
+    limits = sorted({limit for limit, *_ in tuned} | {limit for limit, _ in _DEFAULT_ROW_TILES})
+    schedule = []
+    for limit in limits:
+        fc1, fc2 = _get_launch_configs(limit, num_local_experts, topk, n, k, device)
+        tile = fc1['BLOCK_SIZE_M']
+        assert tile == fc2['BLOCK_SIZE_M']
+        if schedule and schedule[-1][1] == tile:
+            schedule.pop()
+        schedule.append((limit, tile))
+    return tuple(schedule)
 
 
 @triton.jit
@@ -1035,6 +1049,7 @@ def vllm_fused_moe(
     batch_invariant_kwargs: Optional[EPInvariantCombineArgs] = None,
     base_topk: Optional[int] = None,
     num_experts: Optional[int] = None,
+    nvls_metadata: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> torch.Tensor:
     """Fused MoE using the vLLM Triton grouped-GEMM kernel (BF16).
 
@@ -1064,6 +1079,7 @@ def vllm_fused_moe(
             SQUARED_RELU; the gated SiTU-GLU form of the clamp is not implemented here.
         base_topk: Ordinary route width. Wider maps carry additional decode proposals.
         num_experts: Global expert count used for admission after the dispatcher all-gather.
+        nvls_metadata: Per-rank token counts and expert shard owners for uneven NVLS dispatch.
         batch_invariant_kwargs: ``moe_ep_invariant_combine`` (batch-invariant mode) only;
             when set, each token is summed over this rank's subtree of the EP-invariant
             combine tree instead of in top-k order (see ``EPInvariantCombineArgs``).
@@ -1116,7 +1132,19 @@ def vllm_fused_moe(
         from megatron.core.inference.moe.decode_capacity import admit_decode_routes
 
         routing_map, probs = admit_decode_routes(
-            routing_map, probs, base_topk, num_experts, block_m, valid_tokens
+            routing_map,
+            probs,
+            base_topk,
+            num_experts,
+            block_m,
+            valid_tokens,
+            nvls_metadata=nvls_metadata,
+            num_local_experts=num_local_experts,
+            row_tiles=(
+                _row_tile_schedule(num_local_experts, base_topk, N, K, hidden_states.device)
+                if nvls_metadata is not None
+                else ()
+            ),
         )
     align_args = (routing_map, block_m, num_local_experts, local_expert_start, valid_tokens)
     # Keep the large-prefill tile family on one table builder. Switching at the

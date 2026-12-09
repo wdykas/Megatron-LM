@@ -893,6 +893,50 @@ def test_decode_capacity_grouped_gemm(rows, live):
     )
 
 
+def test_decode_capacity_uses_each_nvls_owners_row_tiles():
+    """Unequal EP loads and interleaved expert-TP replicas must agree on one route map."""
+    from megatron.core.inference.moe.decode_capacity import admit_decode_routes
+    from megatron.core.inference.moe.vllm_fused_moe import _get_launch_configs, _row_tile_schedule
+
+    seeded()
+    experts, local, base = 8, 4, 2
+    rank_counts = torch.tensor([1, 30, 100, 30], device="cuda", dtype=torch.int32)
+    owners = torch.tensor([1, 0, 1, 0], device="cuda", dtype=torch.int32)
+    rows = 161
+    weights, ids = torch.rand(rows, experts, device="cuda").topk(base + 1)
+    expected = ids.cpu()
+    counts = expected[:, :base].flatten().bincount(minlength=experts)
+    tiles = [
+        _get_launch_configs(n * 4, local, base, 128, 64, ids.device)[0]["BLOCK_SIZE_M"]
+        for n in rank_counts.tolist()
+    ]
+    assert tiles[0] != tiles[-1]
+    room = [
+        min(
+            (-int(counts[e])) % t for owner, t in zip(owners.tolist(), tiles) if owner == e // local
+        )
+        for e in range(experts)
+    ]
+    for row, expert in enumerate(expected[:, base].tolist()):
+        if room[expert]:
+            room[expert] -= 1
+        else:
+            expected[row, base] = -1
+    schedule = _row_tile_schedule(local, base, 128, 64, ids.device)
+    actual, _ = admit_decode_routes(
+        ids,
+        weights,
+        base,
+        experts,
+        tiles[0],
+        _dev_scalar(rows),
+        nvls_metadata=(rank_counts, owners),
+        num_local_experts=local,
+        row_tiles=schedule,
+    )
+    assert torch.equal(actual.cpu(), expected)
+
+
 def test_decode_capacity_graph_tracks_live_rows():
     """Replay one captured route plan while the live prefix shrinks and grows."""
     from megatron.core.inference.moe.decode_capacity import (

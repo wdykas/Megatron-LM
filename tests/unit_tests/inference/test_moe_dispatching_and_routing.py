@@ -428,7 +428,7 @@ class TestNVLSAllGatherVDispatcher:
         SymmetricMemoryManager.destroy()
         Utils.destroy_model_parallel()
 
-    def _make_dispatcher(self):
+    def _make_dispatcher(self, extra_slots=0):
         from megatron.core.parallel_state import get_expert_model_parallel_group
         from megatron.core.transformer.moe.moe_utils import get_default_pg_collection
         from megatron.core.transformer.moe.token_dispatcher_inference import (
@@ -446,7 +446,8 @@ class TestNVLSAllGatherVDispatcher:
 
         NVLSAllGatherVDispatcher.allocate_buffers(
             per_rank_worst_case_token_count=_NVLS_ENGINE_MAX_TOKENS,
-            topk=NANOV3_BASE["moe_router_topk"],
+            topk=NANOV3_BASE["moe_router_topk"] + extra_slots,
+            decode_capacity_ep_rank=ep_rank if extra_slots else None,
             hidden_size=NANOV3_BASE["hidden_size"],
             tp_ep_group=ep_group,
         )
@@ -464,6 +465,33 @@ class TestNVLSAllGatherVDispatcher:
         dispatcher = self._make_dispatcher()
         assert dispatcher.topk == NANOV3_BASE["moe_router_topk"]
         assert dispatcher.ep_size == Utils.world_size
+
+    def test_packed_decode_route_widths(self):
+        """Exercise even and odd route widths against the same symmetric buffers."""
+        if Utils.world_size < 2:
+            pytest.skip("NVLS transport requires a peer rank")
+        dispatcher = self._make_dispatcher(extra_slots=2)
+        rank = dispatcher.ep_rank
+        group = dispatcher.ep_group
+        tokens = rank + 1
+        total = Utils.world_size * (Utils.world_size + 1) // 2
+        start = rank * (rank + 1) // 2
+        hidden = torch.zeros(
+            tokens, NANOV3_BASE["hidden_size"], dtype=torch.bfloat16, device="cuda"
+        )
+        for width in (6, 8, 7, 6):
+            expected = torch.arange(total * width, device="cuda").reshape(total, width)
+            ids = expected[start : start + tokens].clone()
+            probs = ids.float() / 8
+            hx, px = dispatcher.dispatch_preprocess(hidden, ids, probs)
+            _, gathered = dispatcher.token_dispatch(hx, px)
+            assert torch.equal(dispatcher.routing_map[:total], expected)
+            assert torch.equal(gathered[:total], expected.float() / 8)
+            counts, owners = dispatcher.decode_capacity_metadata()
+            assert counts.tolist() == list(range(1, Utils.world_size + 1))
+            assert owners.tolist() == list(range(Utils.world_size))
+            # Every peer has finished reading this width before reusing the packed buffers.
+            torch.distributed.barrier(group=group)
 
     @pytest.mark.parametrize("seed", [42, 123, 7])
     @pytest.mark.parametrize(

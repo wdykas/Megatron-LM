@@ -123,6 +123,12 @@ def _remaining_rows(
     COUNTS,
     PROPOSALS,
     ROOM,
+    RANK_COUNTS,
+    OWNERS,
+    RANKS: tl.constexpr,
+    RANK_PAD: tl.constexpr,
+    LOCAL_EXPERTS: tl.constexpr,
+    ROW_TILES: tl.constexpr,
     GROUPS: tl.constexpr,
     PAD: tl.constexpr,
     EXPERTS: tl.constexpr,
@@ -132,7 +138,20 @@ def _remaining_rows(
     group = tl.arange(0, PAD)
     offset = group * EXPERTS + expert
     baseline = tl.sum(tl.load(COUNTS + offset, group < GROUPS, other=0))
-    spare = (TILE - baseline % TILE) % TILE
+    if RANKS:
+        rank = tl.arange(0, RANK_PAD)
+        hint = tl.load(RANK_COUNTS + rank, rank < RANKS, other=0) * RANKS
+        owner = tl.load(OWNERS + rank, rank < RANKS, other=-1)
+        tile = tl.full((RANK_PAD,), ROW_TILES[-1][1], tl.int32)
+        for i in tl.static_range(len(ROW_TILES) - 2, -1, -1):
+            tile = tl.where(hint <= ROW_TILES[i][0], ROW_TILES[i][1], tile)
+        # All ranks must agree on the gates. Every TP replica of the expert must
+        # fit the added rows in its own baseline tiles, including at unequal loads.
+        spare = tl.min(
+            tl.where(owner == expert // LOCAL_EXPERTS, (tile - baseline % tile) % tile, 2147483647)
+        )
+    else:
+        spare = (TILE - baseline % TILE) % TILE
     proposals = tl.load(PROPOSALS + offset, group < GROUPS, other=0)
     earlier = tl.cumsum(proposals) - proposals
     tl.store(ROOM + offset, tl.maximum(spare - earlier, 0), group < GROUPS)
@@ -206,7 +225,18 @@ def _admit(
     tl.store(OUT_WEIGHTS + addr, normalized, mask)
 
 
-def admit_decode_routes(ids, weights, base_topk, num_experts, row_tile, valid_tokens):
+def admit_decode_routes(
+    ids,
+    weights,
+    base_topk,
+    num_experts,
+    row_tile,
+    valid_tokens,
+    *,
+    nvls_metadata=None,
+    num_local_experts=None,
+    row_tiles=(),
+):
     """Cap optional routes using the full dispatched batch and the baseline GEMM row tile."""
     rows, width = ids.shape
     assert 0 < base_topk < width <= num_experts and row_tile > 0
@@ -232,8 +262,22 @@ def admit_decode_routes(ids, weights, base_topk, num_experts, row_tile, valid_to
             triton.next_power_of_2(width),
             group,
         )
+        rank_counts, owners = nvls_metadata if nvls_metadata is not None else (counts, counts)
+        ranks = owners.numel() if nvls_metadata is not None else 0
         _remaining_rows[(num_experts,)](
-            counts, proposals, room, groups, triton.next_power_of_2(groups), num_experts, row_tile
+            counts,
+            proposals,
+            room,
+            rank_counts,
+            owners,
+            ranks,
+            triton.next_power_of_2(max(ranks, 1)),
+            num_local_experts or num_experts,
+            row_tiles,
+            groups,
+            triton.next_power_of_2(groups),
+            num_experts,
+            row_tile,
         )
         _admit[(groups,)](
             ids,

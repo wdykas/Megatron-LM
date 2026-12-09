@@ -547,7 +547,7 @@ existing checkpoint's dynamic generation or server command:
 
 ```sh
 --transformer-impl inference_optimized --bf16 \
---inference-grouped-gemm-backend vllm --inference-moe-token-dispatcher-type nccl \
+--inference-grouped-gemm-backend vllm --inference-moe-token-dispatcher-type nvls \
 --inference-moe-decode-extra-experts 2
 ```
 
@@ -561,13 +561,13 @@ weights come from the checkpoint's sigmoid scores and share its original total r
 flowchart TD
     A["Trained sigmoid router scores each token"] --> B["Keep its ordinary top-k expert IDs"]
     A --> C["Propose the next distinct experts"]
-    B --> D["Gather tokens, routes and scores across expert-parallel ranks"]
+    B --> D["NVLS AllGatherV gathers tokens, routes and scores"]
     C --> D
     D --> E["Count ordinary assignments per expert"]
     E --> F["Admit proposals into spare rows of already scheduled tiles"]
     F --> G["Normalize accepted weights per token"]
     G --> H["Grouped FC1 → nonlinear activation → grouped FC2"]
-    H --> I["Combine expert outputs for each token"]
+    H --> I["NVLS ReduceScatterV returns combined outputs to each rank"]
 ```
 
 For a four-row tile, five tokens using top-2 can make ten ordinary assignments as shown below.
@@ -595,8 +595,11 @@ narrow it. For example, layers 3 and 5 are selected with
 `inference_moe_decode_extra_layers`. Start a fresh engine when changing these settings so its
 buffers and CUDA graphs are built for the requested route width.
 
-The implementation uses the BF16 vLLM-style Triton backend included in Megatron. Distributed
-expert dispatch uses NCCL. Ordinary prefill, mixed steps, and training use the checkpoint's
+The implementation uses the BF16 vLLM-style Triton backend included in Megatron. On NVLink systems
+the default NVLS dispatcher gathers each layer's packed route width and returns outputs with
+ReduceScatterV. Each rank uses the token counts already exchanged by NVLS to determine the
+tile height on each expert's owning device. For expert-TP replicas the smallest available
+row budget applies. NCCL dispatch is also supported. Ordinary prefill, mixed steps, and training use the checkpoint's
 original routing. The extra choices depend on the other tokens in the batch, so the feature
 requires batch-invariant mode to be off. The tile budget applies to FC1 and FC2. Routing,
 dispatch traffic, activation and final reduction can still affect end-to-end latency.
