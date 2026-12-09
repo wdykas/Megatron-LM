@@ -1,0 +1,178 @@
+Compact route maps for the FlashInfer BF16 grouped MoE backend (SM103).
+Apply from the FlashInfer csrc directory with git apply.
+Upstream project: https://github.com/flashinfer-ai/flashinfer (Apache-2.0)
+Base source SHA-256:
+  979ac4a90272d795392f1cfbc5f8eb8da10d4a3e45200ae1c62c7f6291fafd64  fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh
+  5dc14fe6eb6afaa7e966f62c597f0ffc9c3499f26b1f0a190eaa22fb01703d82  fused_moe/cutlass_backend/flashinfer_cutlass_fused_moe_binding.cu
+
+--- a/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh
++++ b/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh
+@@ -1,3 +1,5 @@
++extern "C" void** nt4_dispatch_workspace();
++extern "C" bool nt4_dispatch_has_masks();
+ /*
+  * Copyright (c) 2020-2025, NVIDIA CORPORATION.  All rights reserved.
+  *
+@@ -1549,6 +1551,72 @@
+ // (k-1)*rows_in_input all map to row 0 in the original matrix. Thus, to know where to read in the
+ // source matrix, we simply take the modulus of the expanded index.
+ 
++
++#ifdef ENABLE_BF16
++template<typename Kernel, typename... Args>
++inline void nt4_launch_route_io(Kernel kernel, int blocks, int threads, bool pdl, cudaStream_t stream, Args... args) {
++  cudaLaunchConfig_t cfg{};cfg.gridDim=blocks;cfg.blockDim=threads;cfg.stream=stream;
++  cudaLaunchAttribute attr{};attr.id=cudaLaunchAttributeProgrammaticStreamSerialization;
++  attr.val.programmaticStreamSerializationAllowed=pdl;cfg.attrs=&attr;cfg.numAttrs=1;
++  cudaLaunchKernelEx(&cfg,kernel,args...);
++}
++__global__ void nt4_expand_routes_768(const __nv_bfloat16* x, __nv_bfloat16* y,
++    const float* scales, float* sorted_scales, const int* source, const int64_t* offsets,
++    int experts, int n, int k) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++  cudaGridDependencySynchronize();
++#endif
++  int lane=threadIdx.x%32, row=(blockIdx.x*blockDim.x+threadIdx.x)/32;
++  int valid=static_cast<int>(offsets[experts]);
++  if(row>=valid) return;
++  int src=__shfl_sync(0xffffffffU,lane==0?source[row]:0,0);
++  int token=src%n;
++  if(lane==0 && sorted_scales) sorted_scales[row]=scales[token*k+src/n];
++  const uint4* in=reinterpret_cast<const uint4*>(x)+token*96;
++  uint4* out=reinterpret_cast<uint4*>(y)+row*96;
++  #pragma unroll
++  for(int i=lane;i<96;i+=32) out[i]=in[i];
++}
++
++template<int K>
++__global__ void nt4_finalize_routes_768(const __nv_bfloat16* expanded, __nv_bfloat16* output,
++    const float* weights, const int* inverse, const int* ids, int n, int start, int local) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++  cudaGridDependencySynchronize();
++#endif
++  int lane=threadIdx.x%32, token=(blockIdx.x*blockDim.x+threadIdx.x)/32;
++  if(token>=n) return;
++  int index=-1;float probability=0;
++  if(lane<K) {
++    int e=ids[token*K+lane]-start;
++    if(static_cast<unsigned>(e)<static_cast<unsigned>(local)) {index=inverse[lane*n+token];probability=weights[token*K+lane];}
++  }
++  union Vector { uint4 packed; unsigned short bf[8]; };
++  float accum[3][8]={};
++  #pragma unroll
++  for(int k=0;k<K;++k) {
++    int row=__shfl_sync(0xffffffffU,index,k);
++    float weight=__shfl_sync(0xffffffffU,probability,k);
++    if(row<0) continue;
++    const uint4* in=reinterpret_cast<const uint4*>(expanded)+row*96+lane;
++    #pragma unroll
++    for(int j=0;j<3;++j) {
++      Vector v;v.packed=in[j*32];
++      #pragma unroll
++      for(int h=0;h<8;++h) accum[j][h]=fmaf(weight,__uint_as_float(unsigned(v.bf[h])<<16),accum[j][h]);
++    }
++  }
++  uint4* out=reinterpret_cast<uint4*>(output)+token*96+lane;
++  #pragma unroll
++  for(int j=0;j<3;++j) {
++    Vector v;
++    #pragma unroll
++    for(int h=0;h<8;++h) v.bf[h]=__bfloat16_as_ushort(__float2bfloat16_rn(accum[j][h]));
++    out[j*32]=v.packed;
++  }
++}
++#endif
++
+ constexpr static int EXPAND_THREADS_PER_BLOCK = 256;
+ 
+ template <class InputActivationsType, class ExpandedActivationsType,
+@@ -1820,6 +1888,16 @@
+                        "Per-expert act scale for FC1 is only supported for NVFP4 activations");
+ #endif
+ 
++#ifdef ENABLE_BF16
++  if constexpr (std::is_same_v<InputActivationsType,__nv_bfloat16> && std::is_same_v<ExpandedActivationsType,__nv_bfloat16>) {
++    if(hidden_size==768 && !prequant_scales && !input_sf && !use_per_expert_act_scale && unpermuted_scales && (k==10 || k==12)) {
++      int threads=128, warps=threads/32;int blocks=(num_rows*k+warps-1)/warps;
++      nt4_launch_route_io(nt4_expand_routes_768,blocks,threads,enable_pdl,stream,unpermuted_input,permuted_output,unpermuted_scales,permuted_scales,
++          permuted_row_to_unpermuted_row,static_cast<int64_t const*>(expert_first_token_offset),num_experts_per_node,static_cast<int>(num_rows),k);
++      return;
++    }
++  }
++#endif
+   TLLM_CHECK_WITH_INFO(((hidden_size * std::min(sizeof_bits<InputActivationsType>::value,
+                                                 sizeof_bits<ExpandedActivationsType>::value)) %
+                         128) == 0,
+@@ -2136,6 +2214,17 @@
+     int64_t const unpadded_cols, int64_t const experts_per_token,
+     int64_t const num_experts_per_node, MOEParallelismConfig parallelism_config,
+     bool const enable_alltoall, bool enable_pdl, cudaStream_t stream) {
++#ifdef ENABLE_BF16
++  if constexpr (std::is_same_v<OutputType,__nv_bfloat16> && std::is_same_v<GemmOutputType,__nv_bfloat16>) {
++    if(!bias && !enable_alltoall && final_scales && padded_cols==768 && unpadded_cols==768 && (experts_per_token==10 || experts_per_token==12)) {
++      int threads=128, blocks=(num_rows+3)/4;int start=num_experts_per_node*parallelism_config.ep_rank;
++      auto fn=experts_per_token==10 ? nt4_finalize_routes_768<10> : nt4_finalize_routes_768<12>;
++      nt4_launch_route_io(fn,blocks,threads,enable_pdl,stream,expanded_permuted_rows,reduced_unpermuted_output,final_scales,unpermuted_row_to_permuted_row,
++          token_selected_experts,static_cast<int>(num_rows),start,static_cast<int>(num_experts_per_node));
++      return;
++    }
++  }
++#endif
+   // Only add bias on rank 0 for tensor parallelism
+   bool const is_rank_0 = parallelism_config.tp_rank == 0;
+   ScaleBiasType const* bias_ptr = is_rank_0 ? bias : nullptr;
+@@ -4246,7 +4335,19 @@
+   int start_expert = num_experts_per_node * parallelism_config.ep_rank;
+   int end_expert = start_expert + num_experts_per_node;
+ 
+-  bool const needs_num_valid = parallelism_config.ep_size > 1;
++  void** nt4maps=nt4_dispatch_workspace();
++  if(nt4maps[0]) {
++    TLLM_CHECK(!min_latency_mode && !use_lora && hidden_size == 768 && inter_size == 4096);
++    expert_first_token_offset_=static_cast<int64_t*>(nt4maps[0]);
++    permuted_row_to_unpermuted_row_=static_cast<int*>(nt4maps[1]);
++    unpermuted_row_to_permuted_row=static_cast<int*>(nt4maps[2]);
++    permuted_token_selected_experts_=static_cast<int*>(nt4maps[3]);
++    if(nt4maps[4]) {
++      permuted_data_=static_cast<T*>(nt4maps[4]);
++      permuted_token_final_scales_=static_cast<float*>(nt4maps[5]);
++    }
++  }
++  bool const needs_num_valid = parallelism_config.ep_size > 1 || nt4_dispatch_has_masks();
+   int64_t const* num_valid_tokens_ptr =
+       needs_num_valid ? expert_first_token_offset_ + num_experts_per_node : nullptr;
+ 
+@@ -4302,8 +4403,8 @@
+                 min_latency_params.active_expert_global_ids, enable_pdl);
+     sync_check_cuda_error(stream);
+   } else {
+-    bool fused_prologue_result = false;
+-    if (!use_sm90_mixed_input_gemm) {
++    bool fused_prologue_result = (nt4maps[0] != nullptr);
++    if (!fused_prologue_result && !use_sm90_mixed_input_gemm) {
+       // WAR: fusedBuildExpertMapsSortFirstToken kernel will lead to illegal memory access for
+       // W4AFP8
+       fused_prologue_result = fusedBuildExpertMapsSortFirstToken(
+@@ -4355,7 +4456,7 @@
+       humming_permuted_token_selected_experts = permuted_token_selected_experts_;
+       act_fp8_token_scale_ptr_array = alpha_scale_ptr_array_fc1_;
+     }
+-    expandInputRowsKernelLauncher(
++    if (!nt4maps[4]) expandInputRowsKernelLauncher(
+         input_activations, gemm1_input_expand, token_topk_unpermuted_scales,
+         permuted_token_final_scales_, permuted_row_to_unpermuted_row_,
+         humming_permuted_token_selected_experts, num_rows, hidden_size, experts_per_token,
+--- a/fused_moe/cutlass_backend/flashinfer_cutlass_fused_moe_binding.cu
++++ b/fused_moe/cutlass_backend/flashinfer_cutlass_fused_moe_binding.cu
+@@ -1704,3 +1704,11 @@
+ TVM_FFI_DLL_EXPORT_TYPED_FUNC(init, init);
+ TVM_FFI_DLL_EXPORT_TYPED_FUNC(interleave_moe_weights_for_sm90_mixed_gemm,
+                               interleave_moe_weights_for_sm90_mixed_gemm);
++
++namespace { thread_local void* nt4_dispatch_buffers[6] = {}; thread_local bool nt4_masked_local = false; }
++extern "C" __attribute__((visibility("default"))) void** nt4_dispatch_workspace() { return nt4_dispatch_buffers; }
++extern "C" __attribute__((visibility("default"))) bool nt4_dispatch_has_masks() { return nt4_masked_local; }
++extern "C" __attribute__((visibility("default"))) void nt4_dispatch_set(void** p, int masked) {
++  for(int i=0;i<6;++i) nt4_dispatch_buffers[i]=p[i];
++  nt4_masked_local=masked!=0;
++}
