@@ -912,6 +912,18 @@ def release_capture_constants(owner_graph: torch.cuda.CUDAGraph) -> None:
     _CudagraphGlobalRecord.capture_constants.pop(owner_graph, None)
 
 
+def forget_cuda_graphs(model: torch.nn.Module) -> None:
+    """Drop the graph runners held by the CUDA graph managers in `model`.
+
+    Runners are tied to the inference context they were captured for. Dropping them lets
+    the next engine built on the model capture its own graphs.
+    """
+    for module in model.modules():
+        if isinstance(module, CudaGraphManager):
+            module.cudagraph_runners.clear()
+            module.custom_cudagraphs_lookup_table.clear()
+
+
 def delete_cuda_graphs():
     """Delete all CUDA graphs.
 
@@ -2104,17 +2116,8 @@ class CudaGraphManager(torch.nn.Module, metaclass=ThreadScopedMeta):
 
         if function_name is not None:
             func = getattr(base_module, function_name)
-
-            def wrapped_func(*args, eager=False, cache_key=None, **kwargs):
-                if eager:
-                    return func(*args, **kwargs)
-                out = self(base_module, args, kwargs, cache_key=cache_key)
-                # Unwrap single-element tuple to match the original function's return type.
-                if isinstance(out, tuple) and len(out) == 1:
-                    return out[0]
-                return out
-
-            setattr(base_module, function_name, wrapped_func)
+            # A bound method, not a closure: deepcopy rebinds it to the copied manager.
+            setattr(base_module, function_name, self._call_function)
         else:
             func = None
         self.func = func
@@ -2257,6 +2260,16 @@ class CudaGraphManager(torch.nn.Module, metaclass=ThreadScopedMeta):
         if runner.mempool is None:
             runner.mempool = CudaGraphManager.global_mempool
         return runner
+
+    def _call_function(self, *args, eager=False, cache_key=None, **kwargs):
+        """Run the wrapped function, through its CUDA graph unless `eager`."""
+        if eager:
+            return self.func(*args, **kwargs)
+        out = self(self.func.__self__, args, kwargs, cache_key=cache_key)
+        # Unwrap single-element tuple to match the original function's return type.
+        if isinstance(out, tuple) and len(out) == 1:
+            return out[0]
+        return out
 
     def __call__(self, megatron_module, args, kwargs, cache_key=None):
         """Calls the forward pass of the cudagraphed module.
