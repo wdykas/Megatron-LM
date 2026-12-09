@@ -1,6 +1,7 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
 
 import contextlib
+import gc
 import importlib.util
 import math
 import sys
@@ -190,6 +191,10 @@ def test_dynamic_context_rejects_context_parallelism_before_allocating_cache():
         context_parallel_size=2,
     )
 
+    # Collect earlier tests' garbage now, so a collection inside the constructor does not
+    # shift the memory baseline.
+    gc.collect()
+    torch.cuda.synchronize()
     allocated = torch.cuda.memory_allocated()
     with pytest.raises(ValueError, match="does not support context parallelism"):
         DynamicInferenceContext(model_config, InferenceConfig(buffer_size_gb=0.01))
