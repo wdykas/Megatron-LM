@@ -21,6 +21,7 @@ from megatron.core.inference.model_inference_wrappers.gpt.gpt_inference_wrapper 
     GPTInferenceWrapper,
 )
 from megatron.core.inference.shards_spec import resolve_inference_shard
+from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.inference.text_generation_controllers.text_generation_controller import (
     TextGenerationController,
 )
@@ -65,6 +66,9 @@ def build_dynamic_inference_engine(
     disaggregated = inference_config.disaggregation_shards is not None
     if disaggregated and not inference_config.enable_prefix_caching:
         raise ValueError("disaggregated inference requires prefix caching")
+    # Set on the calling thread's state (see `thread_state`), so it applies to every
+    # engine this thread builds from now on.
+    SymmetricMemoryManager.set_decoupled_barriers(inference_config.symm_mem_decoupled_barriers)
     if engine_cls is None:
         engine_cls = DisaggDynamicInferenceEngine if disaggregated else DynamicInferenceEngine
     elif disaggregated and not issubclass(engine_cls, DisaggDynamicInferenceEngine):

@@ -648,6 +648,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
             rank_token_offset=rank_token_offset,
             ep_max_tokens=ep_max_tokens,
             per_rank_max_tokens=per_rank_max,
+            decoupled_barriers=SymmetricMemoryManager.decoupled_barriers(),
         )
 
         topk = probs.shape[1]
@@ -706,18 +707,23 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         # bitwise-equal to an fp64 reference), deterministic and
         # batch-invariant; "ordered" (default) uses the explicit fixed
         # rank-order fp32 kernel, deterministic by construction anywhere.
-        reduce_scatter_v = (
-            batch_invariant.ordered_reduce_scatter_v if use_ordered else multimem_reduce_scatter_v
-        )
-        reduce_scatter_v(
-            output,
-            rsv["tensor"],
-            rsv["handle"],
+        args = dict(
             rank_token_offset=self._rank_token_offset(),
             ep_max_tokens=self._ep_max_tokens(),
             per_rank_max_tokens=type(self)._per_rank_worst_case_token_count,
-            pairwise_tree=ep_invariant,
         )
+        if use_ordered:
+            batch_invariant.ordered_reduce_scatter_v(
+                output, rsv["tensor"], rsv["handle"], pairwise_tree=ep_invariant, **args
+            )
+        else:
+            multimem_reduce_scatter_v(
+                output,
+                rsv["tensor"],
+                rsv["handle"],
+                decoupled_barriers=SymmetricMemoryManager.decoupled_barriers(),
+                **args,
+            )
         return output.to(torch.bfloat16)
 
     def combine_postprocess(self, hidden_states):

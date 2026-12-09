@@ -243,6 +243,7 @@ class InferenceLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
                 x,
                 symm_mem_buffer["handle"],
                 barrier_before=self.barrier_before_all_gather,
+                decoupled_barriers=SymmetricMemoryManager.decoupled_barriers(),
             )
             return symm_mem_buffer["tensor"]
         else:
@@ -390,6 +391,7 @@ class InferenceColumnParallelLinear(TEColumnParallelLinear):
                 x,
                 symm_mem_buffer["handle"],
                 barrier_before=self.barrier_before_all_gather,
+                decoupled_barriers=SymmetricMemoryManager.decoupled_barriers(),
             )
             return symm_mem_buffer["tensor"]
         else:
@@ -512,7 +514,12 @@ class InferenceRowParallelLinear(TERowParallelLinear):
                 output_dims = list(x.size())
                 output_dims[0] = x.size(0) // self.tp_size
                 output = torch.empty(output_dims, dtype=x.dtype, device=x.device)
-                multimem_reduce_scatter(output, x, symm_mem_buffer["handle"])
+                multimem_reduce_scatter(
+                    output,
+                    x,
+                    symm_mem_buffer["handle"],
+                    decoupled_barriers=SymmetricMemoryManager.decoupled_barriers(),
+                )
                 return output
             else:
                 assert hasattr(self, "residual"), (
@@ -527,6 +534,7 @@ class InferenceRowParallelLinear(TERowParallelLinear):
                     residual,
                     self.next_layer_norm_weights,
                     self.config.layernorm_epsilon,
+                    decoupled_barriers=SymmetricMemoryManager.decoupled_barriers(),
                 )
                 # 1. Residual has the output of the reduce-scatter + residual add
                 #    Care must be taken in the model definition, so as to not apply the
@@ -654,6 +662,7 @@ def inference_all_gather_from_tensor_model_parallel_region(
                 x,
                 symm_mem_buffer["handle"],
                 barrier_before=barrier_before,
+                decoupled_barriers=SymmetricMemoryManager.decoupled_barriers(),
             )
             tensor_list = symm_mem_buffer["tensor"].chunk(tp_size, dim=0)
             return torch.cat(tensor_list, dim=-1).contiguous()
@@ -716,7 +725,12 @@ def inference_reduce_scatter_to_sequence_parallel_region(
             output_dims = list(x.size())
             output_dims[0] = x.size(0) // tp_size
             output = torch.empty(output_dims, dtype=x.dtype, device=x.device)
-            multimem_reduce_scatter(output, symm_mem_buffer["tensor"], symm_mem_buffer["handle"])
+            multimem_reduce_scatter(
+                output,
+                symm_mem_buffer["tensor"],
+                symm_mem_buffer["handle"],
+                decoupled_barriers=SymmetricMemoryManager.decoupled_barriers(),
+            )
             return output
 
     return reduce_scatter_to_sequence_parallel_region(x.contiguous(), group=tp_group)
