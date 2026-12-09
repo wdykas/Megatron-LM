@@ -22,6 +22,7 @@ from typing import Sequence
 import torch
 
 from megatron.core.extensions.transformer_engine import TENorm
+from megatron.core.inference.thread_state import ThreadScopedMeta
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols as LayerSymbols
 from megatron.core.ssm.gdn_layer_config import GDNLayerConfig
@@ -131,10 +132,13 @@ def group_layers_into_shortcut_blocks(
     return grouped_layers
 
 
-class ShortcutMoEBlock(MegatronModule):
+class ShortcutMoEBlock(MegatronModule, metaclass=ThreadScopedMeta):
     """Own and execute one attention-layer/shortcut-MoE pair."""
 
+    # Each thread state (see `megatron.core.inference.thread_state`) gets its own stream, so
+    # threads never queue work behind each other.
     _parallel_stream: torch.cuda.Stream | None = None
+    _thread_scoped = ("_parallel_stream",)
 
     @classmethod
     def _get_a2a_overlap_stream(cls) -> torch.cuda.Stream:

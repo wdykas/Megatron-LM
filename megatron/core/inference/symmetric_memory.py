@@ -16,6 +16,8 @@ from typing import Optional
 
 import torch
 
+from megatron.core.inference.thread_state import ThreadScopedMeta
+
 try:
     import torch.distributed._symmetric_memory as symm_mem
 
@@ -188,8 +190,10 @@ class SymmetricMemoryBuffer:
         }
 
 
-class SymmetricMemoryManager:
+class SymmetricMemoryManager(metaclass=ThreadScopedMeta):
     """Registry of lazily-initialized symmetric memory buffers.
+
+    Each thread state has its own registry (see `megatron.core.inference.thread_state`).
 
     Usage::
 
@@ -199,6 +203,7 @@ class SymmetricMemoryManager:
 
     _buffers: dict[str, SymmetricMemoryBuffer] = {}
     _retired_buffers: dict[str, list[SymmetricMemoryBuffer]] = {}
+    _thread_scoped = ("_buffers", "_retired_buffers")
     _default_size_mb: int = 512
 
     @classmethod

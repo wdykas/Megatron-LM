@@ -19,6 +19,10 @@ and to hold _valid_tokens_tensor — the shared interface that mcore_fused_moe r
 gate kernel work to the valid token prefix. Each dispatcher defines its own
 update_metadata method, invoked from the first instance's token_dispatch so the
 per-step metadata kernel is captured inside the CUDA graph.
+
+Each thread state keeps its own class-level buffers and step metadata (see
+`megatron.core.inference.thread_state`), so co-resident models in one process do not
+share them.
 """
 
 import operator
@@ -35,6 +39,7 @@ from megatron.core.inference.communication.torch_symm_triton import (
 from megatron.core.inference.moe import InferenceGroupedGemmBackend, batch_invariant
 from megatron.core.inference.moe.metadata import fused_metadata_update
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
+from megatron.core.inference.thread_state import ThreadScopedMeta
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import (
     gather_from_sequence_parallel_region,
@@ -51,7 +56,7 @@ from megatron.core.typed_torch import apply_module
 from megatron.core.utils import get_pg_rank, get_pg_size
 
 
-class InferenceAllGatherDispatcherBase(MoEAllGatherTokenDispatcher):
+class InferenceAllGatherDispatcherBase(MoEAllGatherTokenDispatcher, metaclass=ThreadScopedMeta):
     """Minimal base for inference AllGather token dispatchers.
 
     Exists for isinstance checks and to expose _valid_tokens_tensor — the single
@@ -71,6 +76,8 @@ class InferenceAllGatherDispatcherBase(MoEAllGatherTokenDispatcher):
     # would break CUDA graph capture).  This may differ from _valid_tokens_tensor
     # when ranks have unequal token counts.
     _host_valid_tokens_estimate: Optional[int] = None
+
+    _thread_scoped = ("_valid_tokens_tensor", "_host_valid_tokens_estimate")
 
     def __init__(self, *args, runs_metadata_sync: bool = True, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -334,8 +341,21 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
     _symm_agv_routing: Optional[dict] = None
     _symm_agv_probs: Optional[dict] = None
     _symm_rsv: Optional[dict] = None
+    _symm_metadata: Optional[dict] = None
     # moe_ep_invariant_combine: the RSV combine finishes the EP-invariant combine tree.
     _ep_invariant_combine: bool = False
+
+    _thread_scoped = (
+        "_step_metadata",
+        "_per_rank_worst_case_token_count",
+        "_real_token_count_tensor",
+        "_symm_agv_hidden",
+        "_symm_agv_routing",
+        "_symm_agv_probs",
+        "_symm_rsv",
+        "_symm_metadata",
+        "_ep_invariant_combine",
+    )
 
     @classmethod
     def _get_rsv_tensor(cls) -> Optional[torch.Tensor]:
@@ -610,7 +630,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         agv_r = self.__class__._symm_agv_routing
         agv_p = self.__class__._symm_agv_probs
 
-        per_rank_max = self._per_rank_worst_case_token_count
+        per_rank_max = type(self)._per_rank_worst_case_token_count
         global_max = per_rank_max * self.tp_size * self.ep_size
         rank_token_offset = self._rank_token_offset()
         ep_max_tokens = self._ep_max_tokens()
@@ -695,7 +715,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
             rsv["handle"],
             rank_token_offset=self._rank_token_offset(),
             ep_max_tokens=self._ep_max_tokens(),
-            per_rank_max_tokens=self._per_rank_worst_case_token_count,
+            per_rank_max_tokens=type(self)._per_rank_worst_case_token_count,
             pairwise_tree=ep_invariant,
         )
         return output.to(torch.bfloat16)

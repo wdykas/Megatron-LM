@@ -12,6 +12,7 @@ from typing import Any, Optional
 
 import torch
 
+from megatron.core.inference.thread_state import ThreadScopedMeta, get_thread_state
 from megatron.core.utils import accepts_parameter, get_model_config
 
 try:
@@ -100,12 +101,26 @@ def model_eos_token_ids(tokenizer: Any) -> frozenset:
     return frozenset(ids)
 
 
+class _ThreadStateBoundedRows(metaclass=ThreadScopedMeta):
+    """`InferenceMode`'s bounded-rows setting for a thread with a state (see `thread_state`).
+
+    Each co-resident thread sets it for its own steps. It lives apart from `InferenceMode`
+    so that `InferenceMode.is_active()`, which every layer reads, stays a plain class read.
+    """
+
+    enabled = False
+    _thread_scoped = ("enabled",)
+
+
 class InferenceMode:
     """Process-wide flag indicating whether an inference engine is currently using the model.
 
     Modules that need to distinguish between inference and non-inference (e.g. training,
     RL logprobs) paths should read `InferenceMode.is_active()` rather than relying on
     `self.training`, `torch.is_grad_enabled()`, or `inference_context is not None`.
+
+    The bounded-rows setting is kept per thread state (see `thread_state`), because each
+    co-resident thread sets it for its own steps.
     """
 
     _is_active: bool = False
@@ -120,23 +135,28 @@ class InferenceMode:
     def set_active(cls) -> None:
         """Mark the inference engine active and reset its phase to the safe default."""
         cls._is_active = True
-        cls._use_bounded_mxfp8_rows = False
+        cls.set_bounded_mxfp8_rows(False)
 
     @classmethod
     def set_bounded_mxfp8_rows(cls, enabled: bool) -> None:
         """Select bounded FlashInfer MXFP8 rows for the current inference step."""
-        cls._use_bounded_mxfp8_rows = enabled
+        if get_thread_state() is None:
+            cls._use_bounded_mxfp8_rows = enabled
+        else:
+            _ThreadStateBoundedRows.enabled = enabled
 
     @classmethod
     def use_bounded_mxfp8_rows(cls) -> bool:
         """Return whether the current step may use the configured bounded row prefix."""
-        return cls._use_bounded_mxfp8_rows
+        if get_thread_state() is None:
+            return cls._use_bounded_mxfp8_rows
+        return _ThreadStateBoundedRows.enabled
 
     @classmethod
     def unset_active(cls) -> None:
         """Mark the inference engine as inactive. Idempotent."""
         cls._is_active = False
-        cls._use_bounded_mxfp8_rows = False
+        cls.set_bounded_mxfp8_rows(False)
 
     @classmethod
     @contextlib.contextmanager
