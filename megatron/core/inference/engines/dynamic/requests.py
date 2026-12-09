@@ -599,6 +599,7 @@ class RequestIntakeMixin:
                 request.prompt_tokens = request.remaining_prompt_tokens = tokens.pin_memory().to(
                     torch.cuda.current_device(), non_blocking=True
                 )
+                request.host_prompt_tokens = tokens
         return self._admit_request(request)
 
     def _admit_request(

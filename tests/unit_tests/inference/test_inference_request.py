@@ -838,7 +838,7 @@ def test_dynamic_vlm_request_serialize_omits_integer_keyed_engine_salts():
     ),
     [
         (False, False, None, None),  # default: prompt state dropped from payload
-        (True, False, [1, 2, 3, 4], [1, 2, 3, 4]),  # opt-in: prompt state preserved
+        (True, False, [1, 2, 3, 4], None),  # opt-in: only the prompt
         (True, True, None, None),  # offload drops the prompt even when opted in
     ],
 )

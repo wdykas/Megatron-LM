@@ -1075,6 +1075,10 @@ class DynamicInferenceRequest(InferenceRequest):
     # Computed field - not passed by caller
     precomputed_block_hashes: List[int] = field(default_factory=list)
 
+    # Prompt token IDs on the host, if the prompt arrived there. Replies use them so they
+    # don't have to copy the prompt back from the GPU. Not sent to clients.
+    host_prompt_tokens: Optional[torch.Tensor] = field(default=None, repr=False)
+
     # KV handoff metadata describing this request's pinned prefill state.
     # Used by decode-side pulls and prefill-side pushes.
     # Shape: {"request_id", "block_ids", "kv_meta"}.
@@ -1225,26 +1229,30 @@ class DynamicInferenceRequest(InferenceRequest):
         should_drop_prompt_tokens = payload_offloaded or not getattr(
             self.sampling_params, "return_prompt_tokens", False
         )
-        dropped_fields = {}
+        # Values to send instead of the request's own. remaining_prompt_tokens is engine
+        # state that clients don't need.
+        wire_fields = {"remaining_prompt_tokens": None, "host_prompt_tokens": None}
         if should_drop_prompt_tokens:
-            for field_name in ("prompt_tokens", "remaining_prompt_tokens"):
-                if getattr(self, field_name) is not None:
-                    dropped_fields[field_name] = getattr(self, field_name)
+            wire_fields["prompt_tokens"] = None
+        elif self.host_prompt_tokens is not None:
+            wire_fields["prompt_tokens"] = self.host_prompt_tokens
         if payload_offloaded:
-            dropped_fields["generated_log_probs"] = self.generated_log_probs
-            dropped_fields["prompt_log_probs"] = self.prompt_log_probs
-            dropped_fields["routing_indices"] = self.routing_indices
+            wire_fields["generated_log_probs"] = None
+            wire_fields["prompt_log_probs"] = None
+            wire_fields["routing_indices"] = None
 
-        # Dropped fields are nulled only for the duration of super().serialize();
-        # this mutate-and-restore makes serialize() non-reentrant on one request object.
+        # Swap these in only while serializing, then restore them. This makes serialize()
+        # non-reentrant on one request object.
+        own_fields = {field_name: getattr(self, field_name) for field_name in wire_fields}
         try:
-            for field_name in dropped_fields:
-                setattr(self, field_name, None)
+            for field_name, value in wire_fields.items():
+                setattr(self, field_name, value)
             obj = super().serialize()
         finally:
-            for field_name, value in dropped_fields.items():
+            for field_name, value in own_fields.items():
                 setattr(self, field_name, value)
             nvtx_range_pop("DynamicInferenceRequest.serialize")
+        obj.pop("host_prompt_tokens")
 
         obj["events"] = [e.serialize() for e in self.events]
         obj.pop("event_add_engine", None)
@@ -1683,6 +1691,7 @@ class DynamicInferenceRequestRecord:
             uid=self.requests[0].uid,
             prompt=prompt_text,
             prompt_tokens=prompt_tokens,
+            host_prompt_tokens=first_request.host_prompt_tokens,
             media_tensors=first_request.media_tensors,
             offload_params=first_request.offload_params,
             prompt_log_probs=self.requests[0].prompt_log_probs,
