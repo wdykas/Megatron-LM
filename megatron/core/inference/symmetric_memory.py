@@ -156,6 +156,22 @@ class SymmetricMemoryBuffer:
         }
 
 
+def _default_group_timeout_ms() -> int:
+    """Return the default process group's timeout in milliseconds, or 0 if there is none.
+
+    PyTorch has no public way to read a group's timeout, so this reads the CUDA backend's
+    options. A world without a CUDA backend (for example gloo only), or a backend without
+    that option, gives 0.
+    """
+    if not torch.distributed.is_initialized():
+        return 0
+    try:
+        backend = torch.distributed.group.WORLD._get_backend(torch.device("cuda"))
+        return int(backend.options._timeout.total_seconds() * 1000)
+    except (RuntimeError, AttributeError):
+        return 0
+
+
 class SymmetricMemoryManager:
     """Registry of lazily-initialized symmetric memory buffers.
 
@@ -167,6 +183,8 @@ class SymmetricMemoryManager:
 
     _buffers: dict[str, SymmetricMemoryBuffer] = {}
     _retired_buffers: dict[str, list[SymmetricMemoryBuffer]] = {}
+    _decoupled_barriers: bool = False
+    _barrier_timeout_ms: int = 0
     _default_size_mb: int = 512
 
     @classmethod
@@ -212,6 +230,32 @@ class SymmetricMemoryManager:
         else:
             cls._buffers.clear()
             cls._retired_buffers.clear()
+
+    @classmethod
+    def set_decoupled_barriers(cls, enabled: bool) -> None:
+        """Set whether collectives over these buffers sync in one-block barrier kernels.
+
+        See `torch_symm_triton.barrier.symm_mem_sync_if`. It is set from
+        `InferenceConfig.symm_mem_decoupled_barriers` when an engine is built. The barriers
+        wait for peers as long as an NCCL collective would, which is the default process
+        group's timeout (see `barrier_timeout_ms`).
+        """
+        cls._decoupled_barriers = enabled
+        cls._barrier_timeout_ms = _default_group_timeout_ms() if enabled else 0
+
+    @classmethod
+    def decoupled_barriers(cls) -> bool:
+        """Return the value set by `set_decoupled_barriers` (default False)."""
+        return cls._decoupled_barriers
+
+    @classmethod
+    def barrier_timeout_ms(cls) -> int:
+        """Return how long, in ms, a decoupled barrier waits for a peer before failing.
+
+        0 means it waits forever. When decoupled barriers are on, this is the default
+        process group's timeout.
+        """
+        return cls._barrier_timeout_ms
 
     @classmethod
     def is_initialized(cls, key: str) -> bool:

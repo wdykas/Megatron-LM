@@ -864,6 +864,12 @@ class InferenceConfig:
     """Which sampling kernels to use during inference. Falls back to "torch" with a warning if
     "flashinfer" is requested but the package is not installed."""
 
+    symm_mem_decoupled_barriers: bool = False
+    """Run the cross-GPU barriers of symmetric-memory collectives as separate one-block
+    kernels instead of inside every block, so a waiting collective holds at most one SM.
+    With in-kernel barriers, the spinning blocks of a collective on one stream could hold
+    the SMs that a collective on another stream needs while both wait on peer GPUs."""
+
     offset_sampling_seed_by_dp_rank: bool = True
     """
     If True, offset `inference_sampling_seed` by the data-parallel rank when seeding the

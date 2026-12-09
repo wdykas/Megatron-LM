@@ -24,6 +24,7 @@ from megatron.core.inference.inference_request import (
     RequestPayloadStager,
     RequestPromptPreparer,
 )
+from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.inference.text_generation_controllers.text_generation_controller import (
     DecodeOnly,
     TextGenerationController,
@@ -203,6 +204,8 @@ class DynamicInferenceEngine(
         if check_cpu_affinity:
             validate_inference_cpu_affinity()
 
+        # Process-wide, and set before graph capture: it applies to every engine built after.
+        SymmetricMemoryManager.set_decoupled_barriers(inference_config.symm_mem_decoupled_barriers)
         if inference_config.inference_shortcut_moe_overlap:
             inference_config.validate_shortcut_moe_model(model_config)
             from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
