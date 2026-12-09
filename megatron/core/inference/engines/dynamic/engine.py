@@ -374,6 +374,17 @@ class DynamicInferenceEngine(
         """Hook overridden by the KV-handoff engine composition."""
         return []
 
+    def _prefill_round_done(self) -> bool:
+        """Return whether the co-resident prefill worker has sent back its current round.
+
+        Called on every rank at each drain. The co-resident engine overrides it. The
+        model-parallel coordinator broadcasts its answer so all ranks act in the same step.
+        """
+        return False
+
+    def _on_prefill_round_done(self) -> None:
+        """Handle a finished co-resident prefill round. The co-resident engine overrides it."""
+
     def _record_handoff_completion_notification(
         self, request_id: int, failed: bool, source_safe: bool
     ) -> None:
