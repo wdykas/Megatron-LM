@@ -2613,16 +2613,6 @@ class TransformerConfig(ModelParallelConfig):
                         "activation_func_tanh_clamp_scale: the FlashInfer per-token NVFP4 "
                         "kernels only implement unclamped Relu2 and SwiGLU."
                     )
-                if self.gated_linear_unit and (
-                    self.activation_func_clamp_value is not None
-                    or self.glu_linear_offset != 0.0
-                    or self.moe_mlp_glu_interleave_size is not None
-                ):
-                    raise ValueError(
-                        "inference_moe_nvfp4_recipe supports only plain SwiGLU: "
-                        "activation_func_clamp_value, glu_linear_offset and "
-                        "moe_mlp_glu_interleave_size must be unset."
-                    )
                 if self.fp8 or self.fp4_param:
                     raise ValueError(
                         "inference_moe_nvfp4_recipe quantizes BF16 expert weights and "
@@ -2642,6 +2632,19 @@ class TransformerConfig(ModelParallelConfig):
                     "(SwiGLU/GeGLU) only with --inference-grouped-gemm-backend torch or vllm, "
                     "or with inference_moe_nvfp4_recipe, "
                     f"got '{self.inference_grouped_gemm_backend}'."
+                )
+
+            # The inference SwiGLU kernels compute SiLU(gate) * up on [gate | up] halves.
+            # Reject the SwiGLU variants they would otherwise silently ignore.
+            if self.gated_linear_unit and (
+                self.activation_func_clamp_value is not None
+                or self.glu_linear_offset != 0.0
+                or self.moe_mlp_glu_interleave_size is not None
+            ):
+                raise ValueError(
+                    "--transformer-impl='inference_optimized' MoE supports only plain SwiGLU: "
+                    "activation_func_clamp_value, glu_linear_offset and "
+                    "moe_mlp_glu_interleave_size must be unset."
                 )
 
             if (

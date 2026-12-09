@@ -126,6 +126,27 @@ def test_config_accepts_mxfp8_batch_invariant_backends(backend, gated_linear_uni
     assert config.batch_invariant_mode
 
 
+@pytest.mark.parametrize("backend", ["torch", "vllm"])
+@pytest.mark.parametrize(
+    "swiglu_variant",
+    [
+        {"activation_func_clamp_value": 7.0},
+        {"glu_linear_offset": 1.0},
+        {"moe_mlp_glu_interleave_size": 32},
+    ],
+    ids=["clamp", "linear-offset", "interleave"],
+)
+def test_config_rejects_swiglu_variants(backend, swiglu_variant):
+    """The inference SwiGLU kernels only compute plain SiLU(gate) * up."""
+    with pytest.raises(ValueError, match="supports only plain SwiGLU"):
+        _make_base_config(
+            inference_grouped_gemm_backend=backend,
+            gated_linear_unit=True,
+            activation_func=torch.nn.functional.silu,
+            **swiglu_variant,
+        )
+
+
 @pytest.mark.parametrize("grouped_tensor", [False, True])
 def test_config_batch_invariant_device_metadata_gemm(monkeypatch, grouped_tensor):
     monkeypatch.setenv("NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM", "0" if grouped_tensor else "1")
