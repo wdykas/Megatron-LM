@@ -1,0 +1,604 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""Tests for a co-resident engine built through `megatron.core` alone, as an RL framework
+would build it.
+
+They compare outputs with a native engine and cover eviction under KV pressure, a weight
+refit across suspend/resume, rebuilds on one model, a prefill-thread failure, and shutdown.
+The GPU tests skip unless CUDA_MODULE_LOADING=EAGER is set (see `check_cuda_env`)."""
+
+import asyncio
+import gc
+import os
+import subprocess
+import sys
+import threading
+import types
+import weakref
+
+import pytest
+import torch
+import torch.distributed as dist
+
+from megatron.core.inference.config import CoresidentConfig, InferenceConfig, KVCacheManagementMode
+from megatron.core.inference.coresident.engine import CoresidentDynamicInferenceEngine
+from megatron.core.inference.coresident.green_context import (
+    green_contexts_supported,
+    release_partitions,
+    whole_device_partition,
+)
+from megatron.core.inference.coresident.prefill_worker import (
+    PREFILL_THREAD_STATE,
+    check_cuda_env,
+    check_supported,
+)
+from megatron.core.inference.engine_factory import build_dynamic_inference_engine
+from megatron.core.inference.engines.dynamic.loop import EngineState
+from megatron.core.inference.inference_request import Status
+from megatron.core.inference.sampling_params import SamplingParams
+from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
+from megatron.core.inference.thread_state import thread_state_scope
+from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_inference_spec
+from megatron.core.models.gpt.gpt_model import GPTModel
+from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.cuda_graphs import (
+    CudaGraphManager,
+    delete_cuda_graphs,
+    forget_cuda_graphs,
+)
+from megatron.core.transformer.transformer_config import TransformerConfig
+from tests.unit_tests.inference.engines.ssm_test_helpers import (
+    hybrid_mixer_kwargs,
+    hybrid_stack_spec_for,
+    ssm_state_config,
+)
+from tests.unit_tests.test_utilities import Utils
+
+VOCAB = 128
+MAX_SEQ_LEN = 2048
+
+
+def _model(model_type):
+    common = dict(
+        params_dtype=torch.bfloat16,
+        pipeline_dtype=torch.bfloat16,
+        num_attention_heads=4,
+        use_cpu_initialization=True,
+        cuda_graph_impl="local",
+        inference_rng_tracker=True,
+        transformer_impl="inference_optimized",
+        normalization="RMSNorm",
+        add_bias_linear=False,
+        bf16=True,
+    )
+    pgs = ProcessGroupCollection.use_mpu_process_groups()
+    if model_type == "transformer":
+        config = TransformerConfig(num_layers=2, hidden_size=64, **common)
+        model = GPTModel(
+            config=config,
+            transformer_layer_spec=get_gpt_layer_with_inference_spec(),
+            vocab_size=VOCAB,
+            max_sequence_length=MAX_SEQ_LEN,
+            pg_collection=pgs,
+        )
+    else:
+        config = TransformerConfig(
+            num_layers=3,
+            hidden_size=256,
+            is_hybrid_model=True,
+            **hybrid_mixer_kwargs("mamba"),
+            **common,
+        )
+        model = HybridModel(
+            config=config,
+            hybrid_stack_spec=hybrid_stack_spec_for("mamba", inference_optimized=True),
+            vocab_size=VOCAB,
+            max_sequence_length=MAX_SEQ_LEN,
+            hybrid_layer_pattern="M*-",
+            pg_collection=pgs,
+        )
+    model = model.cuda()
+    for param in model.parameters():
+        param.data = param.data.to(torch.bfloat16)
+    return model.eval()
+
+
+def _engine(
+    model, model_type, kv_mode=KVCacheManagementMode.PERSIST, buffer_size_gb=0.2, **options
+):
+    """Builds a co-resident engine on `model`, or a native one when `coresident=None`."""
+    config = InferenceConfig(
+        max_requests=4,
+        max_tokens=512,
+        buffer_size_gb=buffer_size_gb,
+        block_size_tokens=256,
+        max_sequence_length=MAX_SEQ_LEN,
+        num_cuda_graphs=4,
+        use_cuda_graphs_for_non_decode_steps=True,
+        enable_prefix_caching=True,
+        kv_cache_management_mode=kv_mode,
+    )
+    config.coresident = CoresidentConfig()
+    for name, value in options.items():
+        setattr(config, name, value)
+    if model_type == "hybrid":
+        config.mamba_inference_state_config = ssm_state_config(model)
+        config.prefix_caching_mamba_gb = 0.1
+    tokenizer = types.SimpleNamespace(vocab_size=VOCAB, detokenize=lambda tokens: "")
+    return build_dynamic_inference_engine(model=model, tokenizer=tokenizer, inference_config=config)
+
+
+def _native(model, model_type, kv_mode):
+    """Builds a native engine with the same settings.
+
+    It chunks long prompts, as the co-resident engine does."""
+    return _engine(model, model_type, kv_mode, coresident=None, enable_chunked_prefill=True)
+
+
+def _generate(engine, prompts, tokens, first_id=0):
+    params = SamplingParams(
+        num_tokens_to_generate=tokens,
+        termination_id=-1,
+        top_k=1,
+        return_log_probs=True,
+        skip_prompt_log_probs=True,
+    )
+    futures = [engine.add_request(first_id + i, prompt, params) for i, prompt in enumerate(prompts)]
+    while not all(future.done() for future in futures):
+        engine.step_modern()
+    results = [future.result() for future in futures]
+    assert all(r.status == Status.COMPLETED for r in results)
+    assert all(len(r.generated_tokens) == tokens for r in results)
+    return results
+
+
+def _assert_same_outputs(results, reference):
+    """Checks that co-resident results match a native engine's on the same weights.
+
+    The first token's log-prob must be close. At most one request's greedy tokens may differ,
+    to allow for near-ties. Wrong KV pages or state slots would change far more."""
+    for result, expected in zip(results, reference, strict=True):
+        assert result.generated_log_probs[0] == pytest.approx(
+            expected.generated_log_probs[0], abs=0.05
+        )
+    matching = sum(r.generated_tokens == e.generated_tokens for r, e in zip(results, reference))
+    assert matching >= len(reference) - 1
+
+
+def _shutdown(engine, model_for_native=None):
+    asyncio.run(engine.shutdown())
+    for state in (None, PREFILL_THREAD_STATE):
+        with thread_state_scope(state):
+            delete_cuda_graphs()
+    if model_for_native is not None:
+        # Unlike a co-resident engine, a native engine built next on this model keeps the
+        # earlier engine's graph runners, so drop them here.
+        forget_cuda_graphs(model_for_native)
+
+
+def _process_groups(module):
+    """Returns the process groups held by `module`'s submodules, directly or in a collection."""
+    groups = set()
+    for submodule in module.modules():
+        for value in vars(submodule).values():
+            if isinstance(value, ProcessGroupCollection):
+                values = [getattr(value, name, None) for name in value.__dataclass_fields__]
+            else:
+                values = [value]
+            groups.update(v for v in values if isinstance(v, dist.ProcessGroup))
+    return groups
+
+
+def _prefill_running():
+    return any(thread.name == "prefill" for thread in threading.enumerate())
+
+
+def _check_decode_stream(engine):
+    """Records whether each forward runs on the engine's own stream.
+
+    (regression: decode lost its stream and deadlocked next to prefill.)"""
+    on_stream = []
+    forward = engine.async_forward
+
+    async def checked_forward(*args, **kwargs):
+        on_stream.append(torch.cuda.current_stream() == engine._stream)
+        return await forward(*args, **kwargs)
+
+    engine.async_forward = checked_forward
+    return on_stream
+
+
+@pytest.fixture
+def coresident_env():
+    if not green_contexts_supported() or torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("requires green contexts")
+    try:
+        check_cuda_env()
+    except RuntimeError as error:
+        pytest.skip(str(error))
+    Utils.initialize_model_parallel(1, 1)
+    model_parallel_cuda_manual_seed(123, inference_rng_tracker=True, force_reset_rng=True)
+    yield
+    for state in (None, PREFILL_THREAD_STATE):
+        with thread_state_scope(state):
+            delete_cuda_graphs()
+    Utils.destroy_model_parallel()
+
+
+def _refit(model, rebind=False):
+    """Changes the weights so the next tokens differ.
+
+    With `rebind`, the output layer gets a new tensor instead of an in-place change, as some
+    refits do."""
+    if rebind:
+        weight = model.output_layer.weight
+        model.output_layer.weight = torch.nn.Parameter(-weight.detach(), requires_grad=False)
+    else:
+        model.output_layer.weight.neg_()
+    layer_weight = next(
+        p for name, p in model.named_parameters() if name.startswith("decoder.") and p.dim() == 2
+    )
+    layer_weight.mul_(1.5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@pytest.mark.parametrize("model_type", ["transformer", "hybrid"])
+@pytest.mark.parametrize(
+    "kv_mode", [KVCacheManagementMode.PERSIST, KVCacheManagementMode.RECOMPUTE]
+)
+@torch.inference_mode()
+def test_coresident_engine_matches_native_across_refit_and_rebuilds(
+    model_type, kv_mode, coresident_env
+):
+    """Checks that native and co-resident engines built in turn on one model give the same
+    outputs, before and after a refit across suspend/resume."""
+    model = _model(model_type)
+    # Prompts longer than a prefill step run in chunks. Repeated prefixes hit the prefix cache.
+    prompts = [torch.randint(1, VOCAB, (n,)).tolist() for n in (5, 40, 300, 700, 9, 280)]
+    prompts.append(prompts[3][:600])
+
+    # Some modules hold CUDA events and streams, which cannot be copied. The prefill copy
+    # must get its own.
+    layer = model.decoder.layers[0]
+    layer.sync_event, layer.side_stream = torch.cuda.Event(), torch.cuda.Stream(priority=-1)
+    # Build native first, so the co-resident engine copies a model that holds another
+    # engine's graphs.
+    native = _native(model, model_type, kv_mode)
+    reference = _generate(native, prompts, tokens=6)
+    _shutdown(native)
+
+    engine = _engine(model, model_type, kv_mode)
+    prefill_model = engine._worker.model
+    # The prefill copy shares the engine's weights but has its own process groups
+    # (regression: copying a ProcessGroupCollection returned the same object).
+    assert {id(p) for p in prefill_model.parameters()} == {id(p) for p in model.parameters()}
+    assert not _process_groups(prefill_model) & _process_groups(model)
+    # Each SM level has its own set of prefill graphs, because a graph runs on the SMs it
+    # was captured on. The whole-GPU level uses the default set.
+    graph_sets = {
+        key[1]
+        for module in prefill_model.modules()
+        if isinstance(module, CudaGraphManager)
+        for key in module.custom_cudagraphs_lookup_table
+        if isinstance(key, tuple)
+    }
+    levels = engine._worker.executor.sm_levels
+    assert len(levels) > 1
+    assert graph_sets == {level.sm_count for level in levels[:-1]}
+    copied = prefill_model.decoder.layers[0]
+    assert isinstance(copied.sync_event, torch.cuda.Event)
+    assert copied.sync_event is not layer.sync_event
+    assert copied.side_stream != layer.side_stream and copied.side_stream.priority == -1
+    on_stream = _check_decode_stream(engine)
+    first = _generate(engine, prompts, tokens=6)
+    _assert_same_outputs(first, reference)
+
+    # Refit while suspended. In RECOMPUTE mode the refit rebinds the output layer, so the
+    # worker must rebuild its copy. While suspended, the thread runs on the default stream.
+    engine.suspend()
+    assert not _prefill_running()
+    assert torch.cuda.current_stream() == torch.cuda.default_stream()
+    _refit(model, rebind=kv_mode == KVCacheManagementMode.RECOMPUTE)
+    engine.resume()
+    assert engine._worker.model.output_layer.weight is model.output_layer.weight
+    second = _generate(engine, prompts, tokens=6, first_id=len(prompts))
+    assert on_stream and all(on_stream)
+    assert [r.generated_tokens for r in second] != [r.generated_tokens for r in first]
+    _shutdown(engine, model)
+    assert not _prefill_running()
+
+    native = _native(model, model_type, kv_mode)
+    _assert_same_outputs(second, _generate(native, prompts, tokens=6))
+    _shutdown(native)
+    # A second co-resident engine on the same model.
+    engine = _engine(model, model_type, kv_mode)
+    _assert_same_outputs(_generate(engine, prompts, tokens=6), second)
+    _shutdown(engine)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@torch.inference_mode()
+def test_coresident_engine_evicts_and_reprefills(coresident_env):
+    """Checks that under KV pressure the engine evicts running decodes, and the prefill
+    worker recomputes them so they still finish."""
+    model = _model("transformer")
+    # Room for the prompts, not for every request's generated tokens at once.
+    engine = _engine(model, "transformer", buffer_size_gb=0.0011)
+    prompts = [torch.randint(1, VOCAB, (300,)).tolist() for _ in range(4)]
+    _generate(engine, prompts, tokens=500)
+    assert engine.evicted_request_count > 0
+    _shutdown(engine)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@torch.inference_mode()
+def test_coresident_engine_survives_a_worker_failure(coresident_env):
+    """Checks that a failing prefill thread raises in the engine's step.
+
+    Suspend still completes. It frees the failed wave's pages and requeues its prompts, and
+    resume serves them."""
+    model = _model("transformer")
+    engine = _engine(model, "transformer")
+    allocatable = engine.context.kv_block_allocator.get_allocatable_count()
+    executor = engine._worker.executor
+
+    def fail(prompts):
+        raise MemoryError("injected")
+
+    executor._prefill = fail
+    params = SamplingParams(num_tokens_to_generate=4, termination_id=-1, top_k=1)
+    prompts = [torch.randint(1, VOCAB, (n,)).tolist() for n in (40, 300)]
+    futures = [engine.add_request(i, prompt, params) for i, prompt in enumerate(prompts)]
+    with pytest.raises(RuntimeError, match="prefill thread failed"):
+        for _ in range(1000):
+            engine.step_modern()
+    with pytest.raises(RuntimeError, match="prefill thread failed"):
+        engine.suspend()
+    assert engine.state == EngineState.SUSPENDED
+    assert not _prefill_running()
+    assert engine.pending_kv_import_count == 0
+    # Re-added on resume, as a native engine's waiting requests are.
+    assert list(engine.resume_request_ids) == [0, 1]
+    assert engine.context.kv_block_allocator.get_allocatable_count() == allocatable
+    assert torch.cuda.current_stream() == torch.cuda.default_stream()
+
+    del executor._prefill
+    engine.resume()
+    while not all(future.done() for future in futures):
+        engine.step_modern()
+    assert all(len(future.result().generated_tokens) == 4 for future in futures)
+    _shutdown(engine)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@torch.inference_mode()
+def test_coresident_engine_holds_its_thread(coresident_env):
+    """Checks that a serving engine owns its thread state's decoupled-barrier setting.
+
+    Building another engine in that state fails while it serves, also from another thread
+    without a state, since those share the setting. Suspend and shutdown give back the
+    setting the state had before. (Before, any later build cleared it, and shutdown turned
+    it off for every engine.)"""
+    model = _model("transformer")
+    SymmetricMemoryManager.set_decoupled_barriers(False)
+    engine = _engine(model, "transformer")
+    assert SymmetricMemoryManager.decoupled_barriers()
+    with pytest.raises(ValueError, match="co-resident engine holds this thread state"):
+        _native(model, "transformer", KVCacheManagementMode.PERSIST)
+    errors = []
+
+    def build_elsewhere():
+        try:
+            _native(model, "transformer", KVCacheManagementMode.PERSIST)
+        except ValueError as error:
+            errors.append(error)
+
+    other = threading.Thread(target=build_elsewhere)
+    other.start()
+    other.join()
+    assert errors and "holds this thread state" in str(errors[0])
+    assert SymmetricMemoryManager.decoupled_barriers()
+    engine.suspend()
+    assert not SymmetricMemoryManager.decoupled_barriers()
+    engine.resume()
+    assert SymmetricMemoryManager.decoupled_barriers()
+    _shutdown(engine)
+    assert not SymmetricMemoryManager.decoupled_barriers()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@torch.inference_mode()
+def test_coresident_shutdown_frees_the_prefill_copy(coresident_env):
+    """Checks that shutdown drops the worker's model copy and hands its green contexts back,
+    once, even if called twice. (Before, the copy lived as long as the engine object, and a
+    second shutdown handed the engine's green context back again.)"""
+    model = _model("transformer")
+    engine = _engine(model, "transformer")
+    prefill_model = weakref.ref(engine._worker.model)
+    _shutdown(engine)
+    _shutdown(engine)
+    gc.collect()
+    assert prefill_model() is None
+    assert engine._worker.levels == []
+    first, second = whole_device_partition(), whole_device_partition()
+    assert first is not second
+    release_partitions([first, second])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@torch.inference_mode()
+def test_coresident_engine_records_first_token_before_decode(coresident_env):
+    """Checks that a prompt's first token is recorded as soon as its prefill ends.
+
+    The request may join the decode batch in a later step. A suspend in between must not
+    sample its first token again."""
+    model = _model("transformer")
+    engine = _engine(model, "transformer")
+    # Keep prefilled prompts out of the decode batch for now.
+    engine.schedule_waiting_requests = lambda: None
+    params = SamplingParams(num_tokens_to_generate=4, termination_id=-1, top_k=1)
+    prompts = [torch.randint(1, VOCAB, (n,)).tolist() for n in (40, 300)]
+    futures = [engine.add_request(i, prompt, params) for i, prompt in enumerate(prompts)]
+    for _ in range(1000):
+        if len(engine._prefilled) == len(prompts):
+            break
+        engine.step_modern()
+    assert len(engine._prefilled) == len(prompts)
+    first_tokens = [list(engine.get_request(i).generated_tokens) for i in range(len(prompts))]
+    assert all(len(tokens) == 1 for tokens in first_tokens)
+    assert all(engine.get_request(i).ttft is not None for i in range(len(prompts)))
+
+    engine.suspend()
+    # Each prompt now ends with its first token, so the token is kept, not sampled again.
+    for i, tokens in enumerate(first_tokens):
+        request = engine.get_request(i)
+        assert request.prompt_tokens[-1].item() == tokens[0]
+        assert request.sampling_params.num_tokens_to_generate == 3
+    del engine.schedule_waiting_requests
+    engine.resume()
+    while not all(future.done() for future in futures):
+        engine.step_modern()
+    for future, tokens in zip(futures, first_tokens):
+        assert future.result().generated_tokens[:1] == tokens
+        assert len(future.result().generated_tokens) == 4
+    _shutdown(engine)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@torch.inference_mode()
+def test_coresident_engine_ends_prompt_aborted_before_decode(coresident_env):
+    """Checks that a prompt aborted after its first token ends without a decode step."""
+    model = _model("transformer")
+    engine = _engine(model, "transformer")
+    engine.schedule_waiting_requests = lambda: None
+    params = SamplingParams(num_tokens_to_generate=4, termination_id=-1, top_k=1)
+    future = engine.add_request(0, torch.randint(1, VOCAB, (40,)).tolist(), params)
+    for _ in range(1000):
+        if engine._prefilled:
+            break
+        engine.step_modern()
+    assert engine._prefilled
+    # Abort as the coordinator does.
+    request = engine.get_request(0)
+    request.sampling_params.num_tokens_to_generate = len(request.generated_tokens)
+    del engine.schedule_waiting_requests
+    engine.schedule_waiting_requests()
+    assert future.done()
+    assert len(future.result().generated_tokens) == 1
+    assert engine.context.total_request_count == 0
+    _shutdown(engine)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@torch.inference_mode()
+def test_coresident_engine_constructed_suspended(coresident_env):
+    """Checks that an engine built suspended leaves the thread on the default stream and
+    starts prefill on its first resume.
+
+    RL trainers build it this way before their first step."""
+    model = _model("transformer")
+    engine = _engine(model, "transformer", start_suspended=True)
+    assert torch.cuda.current_stream() == torch.cuda.default_stream()
+    assert not _prefill_running()
+    engine.resume()
+    _generate(engine, [torch.randint(1, VOCAB, (50,)).tolist()], tokens=3)
+    _shutdown(engine)
+
+
+@pytest.mark.parametrize("failure", ["prefill", "decode"])
+def test_a_failing_rank_fails_the_server(failure):
+    """Checks that an error on one rank, in prefill or in the engine step, is logged with its
+    traceback and makes the server exit.
+
+    (regression: the error never surfaced, and the other ranks waited forever.)"""
+    if torch.cuda.device_count() < 2:
+        pytest.skip("requires 2 GPUs")
+    if not green_contexts_supported() or torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("requires green contexts")
+    try:
+        check_cuda_env()
+    except RuntimeError as error:
+        pytest.skip(str(error))
+    server = os.path.join(os.path.dirname(__file__), "test_coresident_engine_ep.py")
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), *[os.pardir] * 4))
+    command = [sys.executable, "-m", "torch.distributed.run", "--standalone"]
+    command += ["--nproc-per-node=2", server, failure]
+    environment = {**os.environ, "PYTHONPATH": root}
+    environment.pop("WORLD_SIZE", None)
+    result = subprocess.run(
+        command, capture_output=True, text=True, timeout=600, env=environment, cwd=root
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, output[-4000:]
+    assert f"RuntimeError: injected {failure} failure" in output, output[-4000:]
+    assert "Traceback" in output
+
+
+def test_rejects_unsupported_configurations():
+    pgs = types.SimpleNamespace(**{name: _Group(1) for name in ("tp", "ep", "pp", "expt_tp")})
+    supported = types.SimpleNamespace(
+        batch_invariant_mode=False,
+        batch_invariant_tp_shards=None,
+        moe_ep_invariant_combine=False,
+        transformer_impl="inference_optimized",
+        inference_disable_triton_nvls_kernels=False,
+        inference_moe_token_dispatcher_type="nvls",
+        moe_shared_expert_overlap=False,
+        num_moe_experts=8,
+    )
+    config = InferenceConfig(enable_prefix_caching=True)
+    check_supported(supported, config, pgs)
+    with pytest.raises(ValueError, match="transformer_impl='inference_optimized'"):
+        check_supported(
+            types.SimpleNamespace(**{**vars(supported), "transformer_impl": "local"}), config, pgs
+        )
+    with pytest.raises(ValueError, match="moe_shared_expert_overlap"):
+        overlapped = types.SimpleNamespace(**{**vars(supported), "moe_shared_expert_overlap": True})
+        check_supported(overlapped, config, pgs)
+    for change in (
+        dict(batch_invariant_mode=True),
+        dict(batch_invariant_tp_shards=2),
+        dict(moe_ep_invariant_combine=True),
+    ):
+        with pytest.raises(ValueError, match="invariant"):
+            check_supported(types.SimpleNamespace(**{**vars(supported), **change}), config, pgs)
+    with pytest.raises(ValueError, match="prefix caching"):
+        check_supported(supported, InferenceConfig(enable_prefix_caching=False), pgs)
+    with pytest.raises(ValueError, match="speculative"):
+        check_supported(
+            supported, InferenceConfig(enable_prefix_caching=True, num_speculative_tokens=2), pgs
+        )
+    for name in ("tp", "pp", "expt_tp"):
+        with pytest.raises(ValueError, match="parallelism of 1"):
+            parallel = types.SimpleNamespace(**{**vars(pgs), name: _Group(2)})
+            check_supported(supported, config, parallel)
+    # With expert parallelism every collective must run in symmetric memory.
+    expert_parallel = types.SimpleNamespace(**{**vars(pgs), "ep": _Group(2)})
+    check_supported(supported, config, expert_parallel)
+    with pytest.raises(ValueError, match="symmetric-memory collectives"):
+        disabled = {**vars(supported), "inference_disable_triton_nvls_kernels": True}
+        check_supported(types.SimpleNamespace(**disabled), config, expert_parallel)
+    # MoE models use the NVLS token dispatcher at every parallelism.
+    with pytest.raises(ValueError, match="NVLS MoE token dispatcher"):
+        nccl = {**vars(supported), "inference_moe_token_dispatcher_type": "nccl"}
+        check_supported(types.SimpleNamespace(**nccl), config, pgs)
+
+    # Groups wider than 32 ranks are allowed. Green contexts already need PyTorch 2.12,
+    # whose symmetric-memory barrier reaches every rank.
+    check_supported(supported, config, types.SimpleNamespace(**{**vars(pgs), "ep": _Group(64)}))
+
+
+class _Group:
+    def __init__(self, size):
+        self._size = size
+
+    def size(self):
+        return self._size
+
+
+def test_rejects_multimodal_models():
+    wrapper = types.SimpleNamespace(supports_image=True, supports_video=False, supports_audio=False)
+    controller = types.SimpleNamespace(inference_wrapped_model=wrapper)
+    with pytest.raises(ValueError, match="text-only"):
+        CoresidentDynamicInferenceEngine(controller, context=None, prefill_worker=None)

@@ -1,0 +1,552 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Prefill worker of a co-resident engine.
+
+The worker is a thread in the engine's process. It computes prompts in place in the
+engine's KV and recurrent-state memory. Each round runs inside a CUDA green context that
+holds some of the GPU's SMs.
+
+The worker runs the engine's model through a copy of its module tree (see `_shared_copy`).
+The copy shares the weights, and nothing that either thread's forward changes.
+
+Some CUDA calls wait for every kernel in the process, including the other thread's. Those
+kernels can be collectives waiting for peer GPUs. Such calls include a device-wide
+synchronize, freeing allocator memory, loading a kernel module, and creating a
+communicator. The worker makes them only while the engine is not decoding: at build, and on
+suspend and resume.
+"""
+
+import copy
+import logging
+import os
+import queue
+import threading
+from collections import defaultdict
+from dataclasses import fields, is_dataclass, replace
+from typing import Dict, List, Optional, Tuple
+
+import torch
+import torch.distributed as dist
+
+from megatron.core.inference.config import (
+    CudaGraphSizingDistribution,
+    InferenceConfig,
+    KVCacheManagementMode,
+)
+from megatron.core.inference.coresident.green_context import (
+    halving_sm_counts,
+    release_partitions,
+    sm_granularity,
+    sm_partitions,
+    whole_device_partition,
+)
+from megatron.core.inference.coresident.messages import PrefillFailure
+from megatron.core.inference.coresident.prefill_executor import (
+    PrefillExecutor,
+    PrefillExecutorEngine,
+)
+from megatron.core.inference.moe import batch_invariant
+from megatron.core.inference.thread_state import (
+    reset_thread_state,
+    set_thread_state,
+    thread_state_scope,
+)
+from megatron.core.inference.utils import InferenceMode
+from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.cuda_graphs import (
+    CudaGraphManager,
+    delete_cuda_graphs,
+    forget_cuda_graphs,
+)
+from megatron.core.transformer.module import MegatronModule
+
+logger = logging.getLogger(__name__)
+
+# Thread state of the worker thread (see `thread_state`). The engine's thread uses the
+# process-wide state.
+PREFILL_THREAD_STATE = "prefill"
+
+# Prefill captures its own CUDA graphs: 16 per SM level, evenly spaced up to the largest
+# prefill graph. Waves come in every size, and an exponential ladder would pad a wave by up
+# to half its size. 16 keeps the padding under a sixteenth of the largest wave while
+# capture time and graph memory, which grow with the number of levels, stay small.
+_PREFILL_CUDA_GRAPHS = 16
+
+
+def coresident_configs(config: InferenceConfig) -> Tuple[InferenceConfig, InferenceConfig]:
+    """Return the engine's and the prefill worker's configs for a co-resident engine.
+
+    The engine only decodes: one token per request per step, with decode CUDA graphs only.
+    The worker prefills with the caller's step budget. Both wrap symmetric-memory
+    collectives in separate barrier kernels, so neither thread's work can wait on the
+    other's (see `torch_symm_triton.barrier.symm_mem_sync_if`).
+    """
+    if config.max_requests is None:
+        raise ValueError("Co-resident prefill requires an explicit max_requests")
+    decode = replace(
+        config,
+        verbose=config._verbose,
+        max_tokens=config.max_requests,
+        use_cuda_graphs_for_non_decode_steps=False,
+        symm_mem_decoupled_barriers=True,
+    )
+    prefill = replace(
+        config,
+        verbose=False,
+        coresident=None,
+        # The engine owns the memory both contexts address, and offloads and restores it.
+        kv_cache_management_mode=KVCacheManagementMode.PERSIST,
+        # The worker's engine captures its graphs when built. It never runs a request loop,
+        # so it leaves the process's garbage collection alone.
+        start_suspended=False,
+        gc_mode="default",
+        symm_mem_decoupled_barriers=True,
+    )
+    if prefill.use_cuda_graphs_for_non_decode_steps and prefill.num_cuda_graphs is not None:
+        if prefill.max_tokens is not None and not prefill.cuda_graph_all_prefills:
+            # Waves never exceed the largest prefill graph, so size the step buffers to it.
+            prefill.max_tokens = min(
+                prefill.max_tokens, max(prefill.cuda_graph_max_tokens, prefill.max_requests)
+            )
+        prefill.cuda_graph_sizing_distribution = CudaGraphSizingDistribution.LINEAR
+        prefill.num_cuda_graphs = _PREFILL_CUDA_GRAPHS
+    return decode, prefill
+
+
+def check_cuda_env() -> None:
+    """Raise unless CUDA loads every kernel module eagerly.
+
+    A module loaded lazily, at its kernel's first launch, waits for every kernel in the
+    process. That includes the other thread's collectives, which may be waiting on peer GPUs.
+
+    The user must set `CUDA_MODULE_LOADING=EAGER` before the process initializes CUDA.
+    PyTorch does not report the mode. With cuda-python the mode is read back from the
+    driver, since the environment may have changed after CUDA read it. Without cuda-python
+    the environment variable is checked.
+    """
+    try:
+        from cuda.bindings import driver
+    except ImportError:
+        eager = os.environ.get("CUDA_MODULE_LOADING") == "EAGER"
+    else:
+        error, mode = driver.cuModuleGetLoadingMode()
+        eager = (
+            error == driver.CUresult.CUDA_SUCCESS
+            and mode == driver.CUmoduleLoadingMode.CU_MODULE_EAGER_LOADING
+        )
+    if not eager:
+        raise RuntimeError(
+            "Co-resident prefill requires CUDA_MODULE_LOADING=EAGER in the environment "
+            "before CUDA initializes (before importing torch or Megatron)"
+        )
+
+
+def check_supported(model_config, config: InferenceConfig, pgs: ProcessGroupCollection) -> None:
+    """Raise if co-resident prefill does not support this configuration.
+
+    Every collective of either thread must use symmetric memory with decoupled barriers. An
+    NCCL collective, or a symmetric-memory kernel that synchronizes inside its blocks, could
+    hold SMs the other thread needs while both wait on peer GPUs.
+    """
+    if model_config.transformer_impl != "inference_optimized":
+        raise ValueError("Co-resident prefill requires transformer_impl='inference_optimized'")
+    if model_config.num_moe_experts and model_config.inference_moe_token_dispatcher_type != "nvls":
+        raise ValueError("Co-resident prefill requires the NVLS MoE token dispatcher")
+    if config.num_speculative_tokens:
+        raise ValueError("Co-resident prefill does not support speculative decoding")
+    if not config.enable_prefix_caching:
+        raise ValueError("Co-resident prefill requires prefix caching")
+    if any(group.size() > 1 for group in (pgs.tp, pgs.pp, pgs.expt_tp)):
+        # Tensor parallelism is not built yet: its sequence-parallel gather before the output
+        # layer (and the embedding's all-reduce with learned position embeddings) runs in NCCL.
+        raise ValueError(
+            "Co-resident prefill requires tensor, pipeline and expert tensor parallelism of 1"
+        )
+    if model_config.moe_shared_expert_overlap:
+        # Its side stream (`SharedExpertMLP.stream`) is shared by the whole process and lies
+        # outside the threads' green contexts.
+        raise ValueError("Co-resident prefill does not support moe_shared_expert_overlap")
+    if (
+        model_config.batch_invariant_mode
+        or batch_invariant.enabled()
+        or model_config.batch_invariant_tp_shards is not None
+        or model_config.moe_ep_invariant_combine
+    ):
+        raise ValueError(
+            "Co-resident prefill does not support the batch-invariant and EP-invariant "
+            "reductions, whose kernels synchronize inside every block"
+        )
+    if pgs.ep.size() > 1:
+        if model_config.inference_disable_triton_nvls_kernels:
+            raise ValueError(
+                "Co-resident prefill with expert parallelism requires the symmetric-memory "
+                "collectives (Triton NVLS kernels)"
+            )
+
+
+def _reachable(root, kind) -> list:
+    """Return every object of type `kind` reachable from `root`.
+
+    The search follows containers and the attributes of modules and dataclasses. The order
+    is the same on every rank.
+    """
+    found, seen, pending = [], set(), [root]
+    while pending:
+        value = pending.pop()
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        if isinstance(value, kind):
+            found.append(value)
+        elif isinstance(value, dict):
+            pending.extend(reversed(list(value.values())))
+        elif isinstance(value, (list, tuple)):
+            pending.extend(reversed(value))
+        elif isinstance(value, torch.nn.Module):
+            pending.extend(reversed(list(vars(value).values())))
+        elif is_dataclass(value) and not isinstance(value, type):
+            pending.extend(reversed([getattr(value, f.name, None) for f in fields(value)]))
+    return found
+
+
+def _shared_tensors(model) -> list:
+    """Return the tensors the prefill copy shares with `model`.
+
+    These are its parameters and buffers, plus the tensors its modules derive from them for
+    inference.
+    """
+    shared = [*model.parameters(), *model.buffers()]
+    for module in model.modules():
+        if isinstance(module, MegatronModule):
+            shared += _reachable(module.derived_inference_state(), torch.Tensor)
+    return shared
+
+
+def _storage_key(tensors) -> tuple:
+    """Return a key that identifies the tensor objects in `tensors` and their memory."""
+    return tuple((id(tensor), tensor.data_ptr()) for tensor in tensors)
+
+
+def _shared_copy(model, group_memo: Dict[int, object]):
+    """Return the prefill thread's copy of `model`, made by `copy.deepcopy` with a memo.
+
+    - Parameters, buffers, and the tensors modules derive from them for inference
+      (`MegatronModule.derived_inference_state`) are shared, not copied. The weights exist
+      once, and a refit of the engine's model, with its `refresh_cache`, updates the copy
+      too.
+    - Each process group maps to a new group over the same ranks (`group_memo`, see
+      `_group_memo`). The two threads' collectives never share a communicator.
+    - Each CUDA event and stream maps to a new one, with default flags and the same stream
+      priority. Each one orders only one thread's work.
+    - CUDA graphs that an earlier engine captured on the model are not copied. The copy
+      captures its own.
+    - Everything else is copied, so the two threads' forwards never share per-call state.
+    """
+    memo = {id(tensor): tensor for tensor in _shared_tensors(model)}
+    for sync in _reachable(model, (torch.cuda.Event, torch.cuda.Stream)):
+        memo[id(sync)] = (
+            torch.cuda.Event()
+            if isinstance(sync, torch.cuda.Event)
+            else torch.cuda.Stream(sync.device, priority=sync.priority)
+        )
+    for module in model.modules():
+        if isinstance(module, CudaGraphManager):
+            memo[id(module.cudagraph_runners)] = []
+            table = module.custom_cudagraphs_lookup_table
+            memo[id(table)] = defaultdict(table.default_factory)
+    memo.update(group_memo)
+    return copy.deepcopy(model, memo)
+
+
+def _rank_lists(groups) -> List[List[Tuple[int, ...]]]:
+    """Return the rank tuples of every rank's group, for each of `groups`.
+
+    Each rank passes its own groups, in the same order on every rank. Collective over all
+    ranks.
+    """
+    mine = [sorted(dist.get_process_group_ranks(group)) for group in groups]
+    gathered = [None] * dist.get_world_size()
+    dist.all_gather_object(gathered, mine)
+    if any(len(lists) != len(mine) for lists in gathered):
+        raise RuntimeError("Ranks hold different process group structures")
+    return [sorted({tuple(lists[i]) for lists in gathered}) for i in range(len(mine))]
+
+
+def _new_subgroups(partition, backend) -> dist.ProcessGroup:
+    """Return this rank's group of `partition`, a list of rank tuples.
+
+    Collective over all ranks.
+    """
+    group, _ = dist.new_subgroups_by_enumeration([list(r) for r in partition], backend=backend)
+    return group
+
+
+def _group_memo(collections) -> Dict[int, object]:
+    """Return a deepcopy memo that gives the copy process groups of its own.
+
+    It maps:
+    - each process group of `collections` to a new group over the same ranks;
+    - each collection to a new collection of the new groups.
+
+    Collective over all ranks.
+
+    Copying a `ProcessGroupCollection` returns the collection itself, so collections are
+    mapped explicitly. Process groups cannot be copied, so the copy fails if a module holds
+    a group outside these collections.
+    """
+    groups = list({id(g): g for g in _reachable(collections, dist.ProcessGroup)}.values())
+    memo = {}
+    for group, partition in zip(groups, _rank_lists(groups)):
+        memo[id(group)] = _new_subgroups(partition, dist.get_backend(group))
+    for collection in collections:
+        remapped = ProcessGroupCollection()
+        # Copy only the fields in vars(). The collection reads unset fields as None, and some
+        # callers check which fields are set.
+        for name, value in vars(collection).items():
+            setattr(remapped, name, copy.deepcopy(value, memo))
+        memo[id(collection)] = remapped
+    return memo
+
+
+def _lockstep_group(pgs: ProcessGroupCollection) -> Optional[dist.ProcessGroup]:
+    """Return a Gloo group of the ranks whose forwards run collectives together.
+
+    These are the ranks linked through tensor- and expert-parallel groups. Returns None for
+    a rank with no such peers.
+    """
+    parent = list(range(dist.get_world_size()))
+
+    def root(rank):
+        while parent[rank] != rank:
+            parent[rank] = parent[parent[rank]]
+            rank = parent[rank]
+        return rank
+
+    for partition in _rank_lists([pgs.tp, pgs.ep]):
+        for ranks in partition:
+            for rank in ranks[1:]:
+                parent[root(rank)] = root(ranks[0])
+    blocks: Dict[int, List[int]] = {}
+    for rank in range(len(parent)):
+        blocks.setdefault(root(rank), []).append(rank)
+    group = _new_subgroups(sorted(blocks.values()), backend="gloo")
+    if group.size() > 1:
+        return group
+    dist.destroy_process_group(group)
+    return None
+
+
+# Groups that a forward's collectives use. The worker creates their communicators up front.
+_FORWARD_GROUPS = ("tp", "cp", "tp_cp", "ep", "expt_tp", "tp_ep", "mp")
+
+
+def _connect(groups) -> None:
+    """Create the NCCL communicators of `groups` now, instead of at first use beside decode."""
+    probe = torch.zeros(1, device="cuda")
+    for group in groups:
+        if group.size() > 1 and dist.get_backend(group) == dist.Backend.NCCL:
+            dist.all_reduce(probe, group=group)
+    torch.cuda.synchronize()
+
+
+def _all_ranks_have(needed_bytes: int, group: Optional[dist.ProcessGroup]) -> bool:
+    """Return whether every rank of `group` has `needed_bytes` of device memory free."""
+    deficit = torch.tensor([needed_bytes - torch.cuda.mem_get_info()[0]], dtype=torch.int64)
+    if group is not None:
+        dist.all_reduce(deficit, op=dist.ReduceOp.MAX, group=group)
+    return int(deficit) <= 0
+
+
+class PrefillWorker:
+    """Prefill thread of a co-resident engine on this GPU.
+
+    Args:
+        model: The engine's model.
+        tokenizer: The engine's tokenizer.
+        config: The worker's config (see `coresident_configs`).
+        prefill_sms: SM counts of the partitions a round may run on beside decode. None
+            derives them from the GPU.
+    """
+
+    def __init__(
+        self, model, tokenizer, config: InferenceConfig, prefill_sms: Optional[List[int]] = None
+    ):
+        pgs = config.resolve_pg_collection()
+        check_supported(model.config, config, pgs)
+        check_cuda_env()
+        self.decode_model = model
+        self._tokenizer = tokenizer
+        self.device = torch.cuda.current_device()
+        self.model = None
+        self._shared = ()
+        self.executor = None
+        self._thread = None
+
+        collections = [pgs, *_reachable(model, ProcessGroupCollection)]
+        self._memo = _group_memo(list({id(c): c for c in collections}.values()))
+        self._groups = [g for g in self._memo.values() if isinstance(g, dist.ProcessGroup)]
+        prefill_pgs = self._memo[id(pgs)]
+        _connect(getattr(prefill_pgs, name) for name in _FORWARD_GROUPS if name in vars(pgs))
+        self._lockstep = _lockstep_group(pgs)
+        self._config = replace(config, pg_collection=prefill_pgs)
+
+        sm_counts = prefill_sms or halving_sm_counts(*sm_granularity())
+        # The partitions a round may run on, then the whole GPU with its own hardware queues.
+        self.levels = sm_partitions(sorted(set(sm_counts))) + [whole_device_partition()]
+
+    def build_model(self) -> None:
+        """Copy the engine's model (see `_shared_copy`). Call once its weights are present."""
+        if self.model is not None:
+            return
+        InferenceMode.set_active()
+        self.model = _shared_copy(self.decode_model, self._memo).eval()
+        self._shared = _storage_key(_shared_tensors(self.decode_model))
+
+    def refit(self) -> None:
+        """Follow a refit of the engine's model. The thread must have stopped.
+
+        A refit that writes the weights in place reaches the copy, since the copy shares
+        them. A refit that rebinds the weights to new tensors, or reallocates derived state,
+        does not reach the copy. Then the copy and the executor, whose graphs address it, are
+        rebuilt.
+        """
+        if self.model is None:
+            return
+        if _storage_key(_shared_tensors(self.decode_model)) == self._shared:
+            return
+        self.release()
+        self.model = None
+        self.build_model()
+
+    def start(
+        self,
+        engine_context,
+        ready: torch.cuda.Event,
+        rounds: queue.SimpleQueue,
+        answers: queue.SimpleQueue,
+    ) -> None:
+        """Start a new thread that serves the rounds the engine sends on `rounds`.
+
+        The thread works on `engine_context`'s memory and answers on `answers`. `ready` is
+        the event that orders writes to that memory. The executor is built first if needed.
+        """
+        if self.executor is None:
+            self.executor = self._build_executor(engine_context)
+        # Autograd modes are per thread. Serve in the engine thread's mode, so each thread
+        # can update tensors the other creates.
+        self._thread = threading.Thread(
+            target=self._serve,
+            args=(rounds, answers, ready, torch.is_inference_mode_enabled()),
+            name="prefill",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def join(self) -> None:
+        """Wait for the thread. Call once the engine and its lockstep peers sent their stop."""
+        if self._thread is not None:
+            self._thread.join()
+            self._thread = None
+
+    def release(self) -> None:
+        """Free the executor's CUDA graphs and buffers. The thread must have stopped.
+
+        Call this before the engine frees the memory they address.
+        """
+        if self.executor is None:
+            return
+        with thread_state_scope(PREFILL_THREAD_STATE):
+            delete_cuda_graphs()
+        # The next executor has a new context, so it must capture its own graphs.
+        forget_cuda_graphs(self.model)
+        self.executor = None
+
+    def close(self) -> None:
+        """Free the executor, the model copy and the worker's process groups, and hand its
+        green contexts back for reuse. The thread must have stopped."""
+        self.release()
+        # The thread state's buffers, such as symmetric memory, were set up over these groups.
+        reset_thread_state(PREFILL_THREAD_STATE)
+        for group in (*self._groups, self._lockstep):
+            if group is not None:
+                dist.destroy_process_group(group)
+        self._groups, self._memo, self._lockstep = [], {}, None
+        self.model = None
+        release_partitions(self.levels)
+        self.levels = []
+
+    def _serve(
+        self,
+        rounds: queue.SimpleQueue,
+        answers: queue.SimpleQueue,
+        ready: torch.cuda.Event,
+        inference_mode: bool,
+    ) -> None:
+        try:
+            set_thread_state(PREFILL_THREAD_STATE)
+            torch.cuda.set_device(self.device)
+            torch.cuda.set_stream(self.levels[-1].stream)
+            with torch.inference_mode(inference_mode), torch.no_grad():
+                self.executor.run(rounds, answers, ready)
+        except BaseException as error:
+            # Log here, since peers may be stuck waiting on this thread's collectives. The
+            # engine raises the error at its next step.
+            logger.exception("The co-resident prefill thread failed")
+            answers.put(PrefillFailure(error))
+
+    def _build_executor(self, engine_context) -> PrefillExecutor:
+        """Build the executor's engine over `engine_context`'s memory and capture its graphs.
+
+        The whole GPU's graph set is captured first. Then each smaller level's set is
+        captured on its own stream, largest first. Capture stops as soon as some lockstep
+        peer lacks free memory for another set as large as the last one.
+        """
+        from megatron.core.inference.engine_factory import build_dynamic_inference_engine
+
+        levels = self.levels
+        with thread_state_scope(PREFILL_THREAD_STATE), torch.no_grad():
+            # A graph replays on the SMs and queues of the stream it was captured on.
+            CudaGraphManager.global_capture_stream = levels[-1].stream
+            with torch.cuda.stream(levels[-1].stream):
+                reserved = torch.cuda.memory_reserved()
+                torch.cuda.reset_peak_memory_stats()
+                engine = build_dynamic_inference_engine(
+                    model=self.model,
+                    tokenizer=self._tokenizer,
+                    inference_config=self._config,
+                    engine_cls=PrefillExecutorEngine,
+                    shared_cache=engine_context.inference_state_tensors(),
+                )
+                needed = torch.cuda.max_memory_reserved() - reserved
+            captured = [levels[-1]]
+            for level in reversed(levels[:-1]):
+                if not _all_ranks_have(needed, self._lockstep):
+                    break
+                CudaGraphManager.global_capture_stream = level.stream
+                with torch.cuda.stream(level.stream):
+                    engine.context.cuda_graph_set = level.sm_count
+                    reserved = torch.cuda.memory_reserved()
+                    torch.cuda.reset_peak_memory_stats()
+                    engine.create_cuda_graphs()
+                    needed = torch.cuda.max_memory_reserved() - reserved
+                captured.append(level)
+            CudaGraphManager.global_capture_stream = levels[-1].stream
+            torch.cuda.synchronize()
+        levels = sorted(captured, key=lambda level: level.sm_count)
+        wave_tokens = max(
+            (
+                dims.token_count
+                for dims in engine.context.cuda_graph_batch_dimensions_list
+                if dims.prefill_req_count > 0
+            ),
+            default=None,
+        )
+        if wave_tokens is None:
+            logger.warning("No CUDA graph serves prefill steps: prefill waves run eagerly")
+        executor = PrefillExecutor(engine, self._lockstep, levels, max_wave_tokens=wave_tokens)
+        logger.info(
+            "co-resident prefill: SM levels %s, waves of up to %d tokens",
+            [level.sm_count for level in levels],
+            executor.max_wave_tokens,
+        )
+        return executor

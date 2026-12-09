@@ -44,7 +44,9 @@ def build_dynamic_inference_engine(
     This is the shared construction path for the high-level inference API and
     framework integrations. When ``disaggregation_shards`` is configured, it
     selects the disaggregated engine, reserves any recurrent-state dummy slot,
-    and applies the prefill/decode coordinator configuration.
+    and applies the prefill/decode coordinator configuration. When ``coresident``
+    is configured, it selects the co-resident engine, which runs prefill on the same
+    GPUs as decode.
 
     Args:
         model: Distributed Megatron model to serve.
@@ -53,9 +55,11 @@ def build_dynamic_inference_engine(
             :class:`InferenceConfig`.
         inference_wrapper_cls: Model inference wrapper implementation.
         engine_cls: Optional engine implementation override. A disaggregated
-            config requires a subclass of :class:`DisaggDynamicInferenceEngine`.
-        shared_cache: KV and recurrent-state tensors of another context on this device
-            for the new context to use (a co-resident prefill worker's context).
+            config requires a subclass of :class:`DisaggDynamicInferenceEngine`, and a
+            co-resident config a subclass of :class:`CoresidentDynamicInferenceEngine`.
+        shared_cache: KV and recurrent-state tensors of another context on this device,
+            for the new context to reuse. Used to build a co-resident prefill worker's
+            context.
 
     Returns:
         A fully configured dynamic inference engine.
@@ -67,12 +71,38 @@ def build_dynamic_inference_engine(
     if inference_config is None:
         inference_config = InferenceConfig()
 
+    from megatron.core.inference.coresident.engine import serving_engine
+
+    if serving_engine() is not None:
+        raise ValueError(
+            "A co-resident engine holds this thread state. Build other engines while it is "
+            "suspended, or on a thread with its own thread state (`set_thread_state`)."
+        )
     disaggregated = inference_config.disaggregation_shards is not None
     if disaggregated and not inference_config.enable_prefix_caching:
         raise ValueError("disaggregated inference requires prefix caching")
-    # Set on the calling thread's state (see `thread_state`), so it applies to every
-    # engine this thread builds from now on.
-    SymmetricMemoryManager.set_decoupled_barriers(inference_config.symm_mem_decoupled_barriers)
+    engine_kwargs = {}
+    if inference_config.coresident is not None:
+        if disaggregated:
+            raise ValueError("coresident and disaggregation_shards are mutually exclusive")
+        from megatron.core.inference.coresident.engine import CoresidentDynamicInferenceEngine
+        from megatron.core.inference.coresident.prefill_worker import (
+            PrefillWorker,
+            coresident_configs,
+        )
+
+        if engine_cls is None:
+            engine_cls = CoresidentDynamicInferenceEngine
+        elif not issubclass(engine_cls, CoresidentDynamicInferenceEngine):
+            raise ValueError("coresident requires a CoresidentDynamicInferenceEngine subclass")
+        inference_config, prefill_config = coresident_configs(inference_config)
+        engine_kwargs["prefill_worker"] = PrefillWorker(
+            model, tokenizer, prefill_config, inference_config.coresident.prefill_sms
+        )
+    else:
+        # Set on the calling thread's state (see `thread_state`). A co-resident engine sets
+        # it itself while it holds the state.
+        SymmetricMemoryManager.set_decoupled_barriers(inference_config.symm_mem_decoupled_barriers)
     if engine_cls is None:
         engine_cls = DisaggDynamicInferenceEngine if disaggregated else DynamicInferenceEngine
     elif disaggregated and not issubclass(engine_cls, DisaggDynamicInferenceEngine):
@@ -113,7 +143,7 @@ def build_dynamic_inference_engine(
     controller = TextGenerationController(
         inference_wrapped_model=inference_wrapped_model, tokenizer=tokenizer
     )
-    engine = engine_cls(controller=controller, context=context)
+    engine = engine_cls(controller=controller, context=context, **engine_kwargs)
     if disaggregated:
         configure_prebuilt_disagg_engine(engine)
     return engine

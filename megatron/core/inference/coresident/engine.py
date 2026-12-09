@@ -1,0 +1,693 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""A dynamic inference engine that hands prompt prefill to a worker thread on the same GPU.
+
+`build_dynamic_inference_engine` returns this engine when `InferenceConfig.coresident` is
+set. The engine still does scheduling, page allocation, prefix caching and the request
+lifecycle, but it only runs decode forwards, on every SM.
+
+For each wave of new prompts, the engine plans pages and recurrent-state slots with
+`DynamicInferenceContext.plan_prefill` and hands the plans to its `PrefillWorker`. The
+worker fills them in place, in the same memory, on a CUDA green context that limits it to
+some of the SMs. Decode keeps running meanwhile. Finished prompts join the decode batch
+through the same admission path as a KV handoff.
+"""
+
+import asyncio
+import queue
+import threading
+import time
+from collections import deque
+from typing import List, Optional
+
+import torch
+
+from megatron.core.inference.config import KVCacheManagementMode
+from megatron.core.inference.contexts.dynamic_context import ContextOverflowError
+from megatron.core.inference.coresident.green_context import (
+    release_partitions,
+    whole_device_partition,
+)
+from megatron.core.inference.coresident.messages import (
+    PlannedPrompt,
+    PrefillFailure,
+    Round,
+    RoundResult,
+    RoundStarted,
+)
+from megatron.core.inference.coresident.prefill_worker import PrefillWorker
+from megatron.core.inference.coresident.sm_scheduler import SmScheduler, SmState
+from megatron.core.inference.disaggregation.decode_admission import (
+    additional_decode_blocks,
+    admit_prefilled_decode,
+    can_admit_prefilled_decode,
+)
+from megatron.core.inference.engines.dynamic.engine import DynamicInferenceEngine
+from megatron.core.inference.engines.dynamic.loop import EngineState
+from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
+from megatron.core.inference.thread_state import ThreadScopedMeta
+from megatron.core.transformer.cuda_graphs import CudaGraphManager, forget_cuda_graphs
+
+
+class _OnStream(threading.local):
+    """Tracks, per thread, whether the thread runs its CUDA work on the engine's stream."""
+
+    entered = False
+
+
+class _Serving(metaclass=ThreadScopedMeta):
+    """The co-resident engine that holds a thread state, and the state's earlier barrier
+    setting.
+
+    It is kept per thread state (see `thread_state`) because the barrier setting is. All
+    threads without a state share one setting, so they share one serving engine too.
+    """
+
+    engine = None
+    previous_barriers = False
+    _thread_scoped = ("engine", "previous_barriers")
+
+
+def serving_engine() -> Optional["CoresidentDynamicInferenceEngine"]:
+    """Return the co-resident engine that holds the calling thread's state, or None.
+
+    An engine holds the state from build or resume until suspend or shutdown. Meanwhile its
+    collectives use decoupled barriers, and the engine's threads run their CUDA work on its
+    stream, so no other engine can be built or served in that state.
+    """
+    return _Serving.engine
+
+
+class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
+    """Decode-only engine that hands prompt prefill to a co-resident prefill worker.
+
+    Threads that build or step the engine run their CUDA work on the engine's stream until
+    the engine suspends or shuts down. That stream is a green context over every SM with
+    its own hardware queues. This keeps decode work from queuing behind the worker's
+    kernels, which may be collectives waiting on peer GPUs (see `whole_device_partition`).
+
+    Args:
+        controller: The engine's text generation controller.
+        context: The engine's inference context, sized for decode.
+        prefill_worker: The worker that prefills the engine's prompts.
+    """
+
+    # The worker's expert-parallel dummy forwards write to this reserved slot, so they
+    # never touch a live request's recurrent state.
+    requires_recurrent_state_dummy_slot = True
+
+    def __init__(self, controller, context, prefill_worker: PrefillWorker):
+        wrapper = controller.inference_wrapped_model
+        if wrapper.supports_image or wrapper.supports_video or wrapper.supports_audio:
+            raise ValueError("Co-resident prefill serves text-only models")
+        self._partition = whole_device_partition()
+        self._stream = self._partition.stream
+        self._on_stream = _OnStream()
+        self._worker = prefill_worker
+        # Queues to and from the worker. None while the worker is stopped.
+        self._rounds: Optional[queue.SimpleQueue] = None
+        self._answers: Optional[queue.SimpleQueue] = None
+        self._result: Optional[RoundResult] = None  # the worker's answer, not yet collected
+        self._failure: Optional[BaseException] = None  # what stopped the worker thread
+        self._round_done = False
+        # Lets planned prompts hold pages and recurrent-state slots before they own a row.
+        context.kv_transfer_enabled = True
+        self._offloaded = deque()  # request ids waiting for a prefill wave
+        self._wave = None  # (request_id, plan) pairs the worker is computing
+        self._wave_tokens = 0
+        # (request_id, blocks, mamba_idx, first_token) ready for decode. The first token is
+        # already recorded and streamed.
+        self._prefilled = deque()
+        # Requests between prompt chunks: request_id -> (blocks so far, recurrent-state slot).
+        self._chunked = {}
+        # Recorded after this engine sets up pages and commits prefix-cache states. The
+        # worker waits on it before writing the same memory.
+        self._ready = torch.cuda.Event()
+        self._prefill_levels = None
+        try:
+            self._use_stream()
+            super().__init__(controller, context)
+            if self._deferred_cuda_graph_capture:
+                # Built suspended. The thread's next work (such as training) is not the
+                # engine's. The first resume starts the worker.
+                self._leave_stream()
+            else:
+                self._start_prefill()
+        except BaseException:
+            # A failed build gives back the thread, the worker's resources unless its thread
+            # started, and the green context.
+            self._leave_stream()
+            if self._rounds is None:
+                self._worker.close()
+            release_partitions([self._partition])
+            self._partition = None
+            raise
+
+    def _use_stream(self) -> None:
+        """Take the calling thread for this engine: its CUDA work runs on the engine's
+        stream, and its collectives use decoupled barriers."""
+        if _Serving.engine is not self:
+            if _Serving.engine is not None:
+                raise RuntimeError("Another co-resident engine holds this thread state")
+            _Serving.previous_barriers = SymmetricMemoryManager.decoupled_barriers()
+            SymmetricMemoryManager.set_decoupled_barriers(True)
+            _Serving.engine = self
+        if not self._on_stream.entered:
+            self._stream.wait_stream(torch.cuda.current_stream())
+            torch.cuda.set_stream(self._stream)
+            self._on_stream.entered = True
+
+    def _leave_stream(self) -> None:
+        """Give the calling thread back: the default stream and its previous barrier setting."""
+        if self._on_stream.entered:
+            default = torch.cuda.default_stream()
+            default.wait_stream(self._stream)
+            torch.cuda.set_stream(default)
+            self._on_stream.entered = False
+        if _Serving.engine is self:
+            SymmetricMemoryManager.set_decoupled_barriers(_Serving.previous_barriers)
+            _Serving.engine = None
+
+    def create_cuda_graphs(self, reset_context: bool = True):
+        self._use_stream()
+        if self._worker.model is None:
+            # First capture. Drop graphs an earlier engine captured on this model, since
+            # they are tied to that engine's context. The weights are loaded by now, so
+            # the worker can copy the model.
+            forget_cuda_graphs(self._worker.decode_model)
+            self._worker.build_model()
+        # A graph replays on the queues and SMs of the stream it was captured on.
+        capture_stream = CudaGraphManager.global_capture_stream
+        CudaGraphManager.global_capture_stream = self._stream
+        try:
+            super().create_cuda_graphs(reset_context=reset_context)
+        finally:
+            CudaGraphManager.global_capture_stream = capture_stream
+            # Capture may leave the thread on another stream.
+            self._on_stream.entered = False
+            self._use_stream()
+
+    def _start_prefill(self) -> None:
+        """Start the worker thread and the queues used to talk to it."""
+        self._ready.record()
+        self._rounds, self._answers = queue.SimpleQueue(), queue.SimpleQueue()
+        self._worker.start(self.context, self._ready, self._rounds, self._answers)
+        levels = [level.sm_count for level in self._worker.executor.sm_levels]
+        if levels != self._prefill_levels:
+            # Rebuild the scheduler only when the levels change, so its measurements
+            # survive suspend and resume.
+            self._prefill_levels = levels
+            self.sm_scheduler = SmScheduler(levels[-1], levels)
+            # Sent when the engine has no prompts for a round.
+            self._empty_round = Round(prompts=[], level=len(levels) - 1, tokens=0)
+        self.sm_scheduler.pause()
+
+    def _stop_prefill(self) -> None:
+        """Finish the current round and stop the worker thread.
+
+        The worker exits only once every lockstep peer's engine has stopped too. Prompts not
+        yet decoding go back to the waiting queue to be prefilled again. If the worker failed,
+        this still cleans up, then raises the failure."""
+        if self._rounds is None:
+            return
+        try:
+            result = self._wait()
+            self.sm_scheduler.round_finished(result.tokens, result.seconds)
+            self._collect(result)
+        finally:
+            self._rounds.put(None)
+            self._worker.join()
+            self._rounds = self._answers = self._result = self._failure = None
+            self._round_done = False
+            self._requeue_unprefilled()
+
+    def _requeue_unprefilled(self) -> None:
+        """Free the pages and slots of every prompt not yet decoding and put it back at the
+        front of the waiting queue, to be prefilled from the start.
+
+        A prompt that already has its first token is prefilled again with that token, as an
+        evicted request is, so the token is not sampled twice."""
+        restart = []
+        for request_id, prompt_blocks, mamba_idx, _ in self._prefilled:
+            self._release(prompt_blocks, mamba_idx)
+            self.requests[request_id].record.checkpoint()
+            restart.append(request_id)
+        self._prefilled.clear()
+        # A wave the worker never answered because it failed.
+        for request_id, plan in self._wave or ():
+            self.context.release_prefill_plan(plan)
+            self._release_chunked(request_id)
+            restart.append(request_id)
+        self._wave = None
+        for request_id in self._offloaded:
+            self._release_chunked(request_id)
+            restart.append(request_id)
+        self._offloaded.clear()
+        for request_id in restart:
+            request = self.get_request(request_id)
+            request.remaining_prompt_tokens = request.prompt_tokens
+            request.finished_chunk_token_count = 0
+            request.num_matched_prefix_blocks = 0
+        self.waiting_request_ids.extendleft(reversed(restart))
+
+    def suspend(self):
+        if self.state in (EngineState.SUSPENDED, EngineState.SUSPENDING):
+            return
+        self._use_stream()
+        try:
+            self._stop_prefill()
+        finally:
+            try:
+                # Unless memory addresses stay fixed, suspend frees memory that the worker's
+                # graphs and context point to, so free those first.
+                if (
+                    self.context.kv_cache_management_mode != KVCacheManagementMode.PERSIST
+                    and not self.context.static_kv_memory_pointers
+                ):
+                    self._worker.release()
+                super().suspend()
+            finally:
+                # While suspended, the thread's next work (such as training) is not the
+                # engine's.
+                self._leave_stream()
+
+    def resume(self):
+        if self.state not in (EngineState.SUSPENDED, EngineState.SUSPENDING):
+            return
+        self._use_stream()
+        super().resume()
+        # Weights change only while suspended, since refit happens between `suspend()` and
+        # `resume()`. Pick up the refit after `super().resume()`, because the experts'
+        # derived state needs inference to be active again.
+        self._worker.refit()
+        self._start_prefill()
+
+    async def shutdown(self):
+        """Stop and free the prefill worker, then shut down the engine.
+
+        With a coordinator, the worker's lockstep peers may never answer unless every engine
+        stops together (the loop reached STOPPING). This happens, for example, when this
+        engine's loop raised. The worker is then neither stopped nor freed, since both would
+        wait on the peers, and it ends with the process."""
+        coordinated = not self.use_coordinator or self.state == EngineState.STOPPING
+        try:
+            if coordinated:
+                self._stop_prefill()
+        finally:
+            if coordinated:
+                self._worker.close()
+            await super().shutdown()
+            self._leave_stream()
+            if coordinated and self._partition is not None:
+                release_partitions([self._partition])
+                self._partition = None
+
+    # ------------------------------------------------------------------
+    # The worker's messages
+    # ------------------------------------------------------------------
+
+    def _receive(self, message) -> None:
+        if isinstance(message, RoundStarted):
+            self.sm_scheduler.round_started(self._prefill_levels[message.level])
+        elif isinstance(message, RoundResult):
+            self._result = message
+        else:
+            assert isinstance(message, PrefillFailure)
+            self._failure = message.error
+        self._raise_failure()
+
+    def _raise_failure(self) -> None:
+        """Raise the worker's failure, if any, instead of waiting for an answer that will
+        never come."""
+        if self._failure is not None:
+            raise RuntimeError("The co-resident prefill thread failed") from self._failure
+
+    def _poll(self) -> bool:
+        """Read the worker's messages so far and return whether it answered the current
+        round. Raises if the worker failed."""
+        self._raise_failure()
+        while self._result is None:
+            if self._answers.empty():
+                return False
+            self._receive(self._answers.get())
+        return True
+
+    def _wait(self) -> RoundResult:
+        """Wait for and return the worker's answer to the current round.
+
+        Raises if the worker failed."""
+        self._raise_failure()
+        while self._result is None:
+            self._receive(self._answers.get())
+        result, self._result = self._result, None
+        return result
+
+    # ------------------------------------------------------------------
+    # Engine-loop hooks
+    # ------------------------------------------------------------------
+
+    @property
+    def pending_kv_import_count(self) -> int:
+        """Prompts queued for the worker, being computed, or waiting to join decode."""
+        return len(self._offloaded) + len(self._wave or ()) + len(self._prefilled)
+
+    @property
+    def max_prompt_tokens(self) -> int:
+        """The longest accepted prompt. Prompts too long for one prefill step run in chunks."""
+        return self.context.max_sequence_length
+
+    def _unsupported_request_error(self, request):
+        """Reject requests for prompt log-probs, which the worker does not compute."""
+        params = request.sampling_params
+        if (params.return_log_probs or params.top_n_logprobs > 0) and not (
+            params.skip_prompt_log_probs
+        ):
+            return ValueError("Co-resident prefill returns log-probs of generated tokens only")
+        return None
+
+    @property
+    def has_admittable_kv_import(self) -> bool:
+        """Whether a prefilled prompt is waiting to join the decode batch.
+
+        Without a coordinator, also true once the worker answered its round, so the next
+        step collects it."""
+        return bool(self._prefilled) or (
+            not self.use_coordinator and self._rounds is not None and self._poll()
+        )
+
+    def schedule_requests(self) -> int:
+        """Receive requests, then collect prefill results and send the worker its next round."""
+        if self._rounds is None:
+            # Suspended: requests wait until the worker runs again. The thread stays free
+            # until `resume()` takes it.
+            return super().schedule_requests()
+        self._use_stream()
+        # Requests the last step evicted for memory are at the front of the waiting queue.
+        # New ones go after them.
+        evicted = len(self.waiting_request_ids)
+        result = super().schedule_requests()
+        # A coordinator signal may have suspended the engine. Its waiting requests stay.
+        if self._rounds is not None:
+            self._exchange_prefill(evicted)
+        return result
+
+    async def async_step(self):
+        self._use_stream()
+        if not self.use_coordinator and self._rounds is not None:
+            # Without a coordinator there are no model-parallel peers to agree with, so
+            # every step talks to the worker. With nothing to decode, wait for the worker's
+            # answer and yield, as the engine loop does for pending handoffs.
+            while not (self._poll() or self.context.total_request_count or self._prefilled):
+                await asyncio.sleep(0.001)
+            self._round_done = self._poll()
+            self._exchange_prefill(evicted=0)
+        return await super().async_step()
+
+    def _prefill_round_done(self) -> bool:
+        # Every rank polls, not only the model-parallel coordinator, so each one sees when
+        # its worker's rounds start.
+        return self._rounds is not None and self._poll()
+
+    def _on_prefill_round_done(self) -> None:
+        # Model-parallel peers must admit the same prompts and plan the same waves at the
+        # same step, so they all act on the coordinator's broadcast decision.
+        self._round_done = True
+
+    def _exchange_prefill(self, evicted: int) -> None:
+        """Queue new and evicted prompts for prefill. Once the worker has answered, collect
+        its results and send the next round.
+
+        Every prompt goes to the worker, so the engine's own admission only sees prefilled
+        requests. A step with no new prompts and no answer costs O(1) host work and no
+        allocations.
+        """
+        waiting = self.waiting_request_ids
+        if waiting:
+            if evicted:
+                # Requests the last step evicted are prefilled again with their generated
+                # tokens. As in the native engine they go first, but behind any prompt
+                # that is between chunks.
+                first = []
+                while self._offloaded and self._offloaded[0] in self._chunked:
+                    first.append(self._offloaded.popleft())
+                first.extend(waiting.popleft() for _ in range(evicted))
+                self._offloaded.extendleft(reversed(first))
+            self._offloaded.extend(waiting)
+            waiting.clear()
+        scheduler = self.sm_scheduler
+        # While paused, no new waves start, though rounds with lockstep peers go on,
+        # possibly empty. The paused time must not count as step time.
+        running = self.state in (EngineState.RUNNING, EngineState.PAUSING)
+        now = time.perf_counter()
+        if running:
+            scheduler.begin_step(now, self.context.total_request_count)
+        else:
+            scheduler.pause()
+        if not self._round_done:
+            return
+        self._round_done = False
+        # The coordinator saw its worker answer. Every peer's worker ran the same joint
+        # forward, so its answer is ready too.
+        result = self._wait()
+        scheduler.round_finished(result.tokens, result.seconds)
+        self._collect(result)
+        # Each answer gets exactly one new round. Every engine sends what queued up since
+        # the last round, possibly nothing. The workers run one joint forward if any of
+        # them has prompts.
+        prompts = self._start_wave() if running else None
+        if not prompts:
+            self._rounds.put(self._empty_round)
+            return
+        prefill_sms = scheduler.decide(
+            SmState(
+                now=now,
+                decode_requests=self.context.total_request_count,
+                round_tokens=self._wave_tokens,
+                queued_tokens=sum(
+                    self.get_request(request_id).remaining_prompt_length
+                    for request_id in self._offloaded
+                ),
+                round_requests=len(prompts),
+            )
+        )
+        self._rounds.put(Round(prompts, self._prefill_levels.index(prefill_sms), self._wave_tokens))
+        scheduler.round_sent(prefill_sms)
+
+    def schedule_waiting_requests(self) -> None:
+        """Admit prefilled prompts into the decode batch."""
+        context = self.context
+        while self._prefilled and can_admit_prefilled_decode(context, 1):
+            request_id, prompt_blocks, mamba_idx, token = self._prefilled[0]
+            request = self.get_request(request_id)
+            if len(request.generated_tokens) >= request.sampling_params.num_tokens_to_generate:
+                # Aborted after its first token, so it needs no decode step.
+                self._prefilled.popleft()
+                self._release(prompt_blocks, mamba_idx)
+                self._complete_without_forward(request_id)
+                continue
+            count = additional_decode_blocks(
+                len(request.prompt_tokens), 1, context.block_size_tokens
+            )
+            continuation = []
+            if count:
+                allocated = context.kv_block_allocator.allocate_memory_blocks(count)
+                if allocated is None:
+                    return
+                continuation = allocated.tolist()
+                context._queue_kv_page_zeroing(continuation)
+            self._prefilled.popleft()
+            self._admit(request, prompt_blocks, mamba_idx, token, continuation)
+
+    # ------------------------------------------------------------------
+    # Prefill waves
+    # ------------------------------------------------------------------
+
+    def _start_wave(self) -> Optional[List[PlannedPrompt]]:
+        """Plan the next wave from the queued prompts. Returns None if none can start."""
+        if not self._offloaded:
+            return None
+        context = self.context
+        executor = self._worker.executor
+        rows = min(
+            executor.max_wave_requests,
+            context.max_requests - context.total_request_count - len(self._prefilled),
+        )
+        tokens = 0
+        wave = []
+        prompts = []
+        while self._offloaded and len(wave) < rows:
+            request = self.get_request(self._offloaded[0])
+            if request.sampling_params.num_tokens_to_generate == 0:
+                # Aborted before its prefill finished.
+                self._offloaded.popleft()
+                self._release_chunked(request.request_id)
+                self._complete_without_forward(request.request_id)
+                continue
+            # Prompts longer than the prefill budget run as consecutive chunks, one per wave.
+            chunk = self._chunk_length(request, executor.max_wave_tokens - tokens, first=not wave)
+            if chunk is None:
+                break
+            # Admit as native scheduling does. A new prompt waits while decode requests are
+            # paused for memory, and any chunk needs pages beyond the decode reserve. The
+            # token check is ignored: it is for the decode step, and prefill has its own.
+            continuing = request.request_id in self._chunked
+            can_add, _, kv_available = context.check_availability(request, chunk)
+            if not kv_available or not (continuing or can_add):
+                break
+            if not continuing:
+                # A planned prompt holds its pages until it joins the decode batch. Keep one
+                # free page per running request so decodes are not evicted to make room.
+                allocator = context.kv_block_allocator
+                needed = context._compute_prefix_match(request, chunk).num_blocks_from_pool
+                if allocator.get_allocatable_count() < needed + context.total_request_count:
+                    break
+            prior, mamba_idx = self._chunked.get(request.request_id, ([], None))
+            start = request.finished_chunk_token_count
+            matched_prefix_blocks = request.num_matched_prefix_blocks
+            try:
+                plan = context.plan_prefill(
+                    request, chunk, prior_block_ids=prior, mamba_idx=mamba_idx
+                )
+            except ContextOverflowError:
+                break
+            self._offloaded.popleft()
+            wave.append((request.request_id, plan))
+            prompts.append(
+                PlannedPrompt(
+                    request_id=request.request_id,
+                    prompt_tokens=request.prompt_tokens,
+                    sampling_params=request.sampling_params,
+                    block_hashes=request.precomputed_block_hashes,
+                    start=start,
+                    matched_prefix_blocks=matched_prefix_blocks,
+                    plan=plan,
+                )
+            )
+            tokens += plan.match.effective_prefill_chunk_length
+            if tokens >= executor.max_wave_tokens:
+                break
+        if not wave:
+            return None
+        # The worker waits on this event, so the engine's page setup and prefix-cache
+        # commits land before it writes the same memory.
+        self._ready.record()
+        self._wave = wave
+        self._wave_tokens = tokens
+        return prompts
+
+    def _chunk_length(self, request, budget: int, first: bool):
+        """Return the prompt tokens of the request's next chunk, or None to wait a wave.
+
+        As in native chunked prefill, a cached prefix does not count against the budget. A
+        first chunk covers the cached prefix plus up to `budget` computed tokens. Otherwise
+        a long cached prefix would be recomputed chunk by chunk, because only a first chunk
+        can restore a cached recurrent state.
+
+        A partial chunk ends on a block boundary, so the recurrent states at later block
+        boundaries can still be cached. The first chunk of a wave may end elsewhere when the
+        budget is smaller than a block.
+        """
+        context = self.context
+        remaining = request.remaining_prompt_length
+        skip = 0
+        if request.finished_chunk_token_count == 0:
+            skip = context._compute_prefix_match(request, remaining).prefix_skip_tokens
+            skip = min(skip, remaining - 1)
+        chunk = skip + min(remaining - skip, budget)
+        if chunk < remaining:
+            block_size = context.block_size_tokens
+            end = (request.finished_chunk_token_count + chunk) // block_size * block_size
+            if end - request.finished_chunk_token_count > skip:
+                chunk = end - request.finished_chunk_token_count
+            elif not first:
+                return None
+        return chunk
+
+    def _collect(self, result: RoundResult) -> None:
+        """Take the worker's results for the current wave, if it had one."""
+        if result.first_tokens is None:
+            return
+        context = self.context
+        unfinished = []
+        prefilled = []
+        scores = result.scores or [None] * len(result.first_tokens)
+        for (request_id, plan), token, score in zip(
+            self._wave, result.first_tokens, scores, strict=True
+        ):
+            request = self.get_request(request_id)
+            # The worker has written these blocks, so later prompts may reuse them.
+            context.register_prefill_plan(request, plan)
+            blocks = list(plan.prior_block_ids) + list(plan.match.matched_block_ids)
+            if plan.new_block_ids is not None:
+                blocks += plan.new_block_ids.tolist()
+            request.finished_chunk_token_count += plan.chunk_length
+            request.remaining_prompt_tokens = request.remaining_prompt_tokens[plan.chunk_length :]
+            if request.remaining_prompt_length:
+                self._chunked[request_id] = (blocks, plan.mamba_idx)
+                unfinished.append(request_id)
+            else:
+                self._chunked.pop(request_id, None)
+                prefilled.append((request, blocks, plan.mamba_idx, token, score))
+        # A chunked prompt continues in the next wave.
+        self._offloaded.extendleft(reversed(unfinished))
+        if context.mamba_slot_allocator is not None:
+            scratch = self._worker.executor.scratch
+            context.mamba_slot_allocator.commit_states(
+                *result.commit, scratch["intermediate_ssm"], scratch["intermediate_conv"]
+            )
+        self._wave = None
+        for request, blocks, mamba_idx, token, score in prefilled:
+            self._accept_first_token(request, blocks, mamba_idx, token, score)
+        if prefilled and self.use_coordinator and self.is_mp_coordinator:
+            # Stream the first tokens now. Joining the decode batch can wait for a later step.
+            self._try_send_streaming_partials()
+
+    def _accept_first_token(self, request, blocks, mamba_idx, token, score) -> None:
+        """Record a prefilled prompt's first token. Queue the request for decode, or
+        complete it if that token already ends it."""
+        if request.sampling_params.num_tokens_to_generate > 0:
+            self._record_first_token_scores(request, score)
+        if self._accept_prefilled_token(request, token):
+            self._release(blocks, mamba_idx)
+            self._complete_without_forward(request.request_id)
+            return
+        self._prefilled.append((request.request_id, blocks, mamba_idx, token))
+
+    # ------------------------------------------------------------------
+    # Decode admission
+    # ------------------------------------------------------------------
+
+    def _release(self, blocks, mamba_idx) -> None:
+        """Return a prompt's pages and recurrent-state slot."""
+        if blocks:
+            self.context.kv_block_allocator.release_memory_blocks(
+                torch.tensor(blocks, dtype=torch.int32, device="cpu")
+            )
+        if mamba_idx is not None:
+            self.context.mamba_metadata.free_slot(mamba_idx)
+
+    def _release_chunked(self, request_id) -> None:
+        """Return the pages and slot of a request dropped between prompt chunks."""
+        self._release(*self._chunked.pop(request_id, ([], None)))
+
+    def _admit(self, request, prompt_blocks, mamba_idx, token, continuation) -> None:
+        """Add a prefilled prompt, whose first token is recorded, to the decode batch."""
+        admit_prefilled_decode(
+            self.context, request, prompt_blocks, continuation, [token], ssm_state_idx=mamba_idx
+        )
+        # Its KV came from the current weights, as for a request a native step admits.
+        if self._generation_epoch is not None and request.kv_cache_epoch is None:
+            request.kv_cache_epoch = [(0, self._generation_epoch)]
+
+    def _record_first_token_scores(self, request, score) -> None:
+        """Record the first token's log-probs as a native prefill step would."""
+        if score is None:
+            return
+        log_prob, top_n = score
+        if request.sampling_params.return_log_probs:
+            request.generated_log_probs = [log_prob]
+        if top_n is not None and request.sampling_params.top_n_logprobs > 0:
+            detokenize = self.controller.tokenizer.detokenize
+            request.generated_top_n_logprobs = [
+                {detokenize([token_id]): value for value, token_id in zip(*top_n)}
+            ]

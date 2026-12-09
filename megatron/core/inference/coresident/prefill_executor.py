@@ -1,0 +1,238 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Run the prompt prefills that a co-resident engine plans.
+
+The executor's context maps the engine's KV pages and recurrent-state buffers. It adds
+each planned prompt with `add_request(req, plan=plan)`, which skips prefix matching,
+allocation and registration. It then runs the forward and returns the first tokens and
+the prefix-cache states the forward extracted, for the engine to commit.
+
+Executors in one prefill expert-parallel group agree on every forward, like native engine
+ranks: an executor with no wave runs a dummy forward whenever a peer prefills. Each round
+runs on one of the executor's SM levels, a green-context stream that its engine picks (see
+`megatron.core.inference.coresident.sm_scheduler`).
+"""
+
+import queue
+import time
+
+import torch
+import torch.distributed as dist
+
+from megatron.core.inference.contexts.attention_context.mamba_metadata import (
+    PrefixCachedMambaMetadata,
+)
+from megatron.core.inference.coresident.messages import RoundResult, RoundStarted
+from megatron.core.inference.engines.dynamic.engine import DynamicInferenceEngine
+from megatron.core.inference.inference_request import DynamicInferenceRequest
+
+
+class PrefillExecutorEngine(DynamicInferenceEngine):
+    """Holds the executor's controller and context. Its request loop never runs.
+
+    It reserves the same dummy recurrent-state slot as the co-resident engine, so both
+    contexts lay out the shared recurrent-state buffers the same way.
+    """
+
+    requires_recurrent_state_dummy_slot = True
+
+
+class PrefillExecutor:
+    """Serves prefill waves for the engine on this GPU.
+
+    Before a wave, the executor waits on the host for the engine's writes. After launching
+    each forward, it waits on the host for the forward to finish. The thread never blocks
+    inside a CUDA call while its forward may still be waiting on other GPUs. A blocking copy
+    would stall the engine thread's copies too.
+
+    Args:
+        engine: A `PrefillExecutorEngine` built over the engine's memory. Only its
+            controller and context are used.
+        lockstep_group: Gloo group of the executors whose forwards share collectives with
+            this one (expert- and tensor-parallel peers), or None when it runs alone.
+        sm_levels: `GreenPartition`s in increasing size, the last one being the whole GPU.
+            Each partition's prefill CUDA graphs are captured on its stream and kept in the
+            context's graph set keyed by its SM count. The whole GPU uses the default set.
+        max_wave_tokens: Optional cap on the prompt tokens in one wave, below the context's
+            step budget, such as the largest CUDA-graphed prefill step. None means no cap.
+    """
+
+    def __init__(self, engine, lockstep_group, sm_levels, max_wave_tokens=None):
+        self.controller = engine.controller
+        self.context = engine.context
+        self.sm_levels = sm_levels
+        self.lockstep_group = lockstep_group
+        self._ready = None  # recorded by the engine after its writes for the current round
+        self._forward_done = torch.cuda.Event()
+        self._ready_wait = 0.0  # seconds the current round waited for the engine's writes
+        metadata = self.context.mamba_metadata
+        self.scratch = {}
+        """Buffers the forward writes prefix-cache states into, for the engine to commit."""
+        if isinstance(metadata, PrefixCachedMambaMetadata):
+            self.scratch = dict(
+                intermediate_ssm=metadata.intermediate_ssm_out,
+                intermediate_conv=metadata.intermediate_conv_out,
+            )
+        self.max_wave_tokens = self.context.max_tokens
+        """Prompt tokens one wave may hold."""
+        if max_wave_tokens is not None:
+            self.max_wave_tokens = min(self.max_wave_tokens, max_wave_tokens)
+        self.max_wave_requests = self.context.max_requests
+        """Prompts one wave may hold."""
+
+    def run(
+        self, rounds: queue.SimpleQueue, answers: queue.SimpleQueue, ready: torch.cuda.Event
+    ) -> None:
+        """Serve the prefill rounds the engine sends on `rounds` and answer on `answers`.
+
+        Runs until the engine and every lockstep peer's engine have stopped. `ready` is the
+        event the engine records after its writes. A round with prompts waits on it first.
+
+        Each round the engine sends a `Round` with the prompts queued since the last one
+        (possibly none), an SM level and their token count. A stopped engine sends None.
+        Lockstep peers run one joint forward when any of them has prompts, and the others
+        join with a dummy forward. The forward uses the largest level any peer asked for.
+        It uses the whole GPU only when all peers ask for it, which an engine does while it
+        has nothing to decode. The engine gets a `RoundStarted` with the level when the
+        forward starts, and a `RoundResult` for every round.
+        """
+        top = len(self.sm_levels) - 1
+        # Each peer sends [has prompts, still running, level, tokens] and we keep the largest
+        # of each. The whole GPU is sent as -1, so a peer that asks for a partition wins.
+        flags = torch.zeros(4, dtype=torch.int32)
+        stopped = False
+        self._ready = ready
+        answers.put(RoundResult(None, None, None, 0, 0.0))
+        while True:
+            message = None if stopped else rounds.get()
+            if message is None:
+                # A stopped executor asks for the whole GPU, so it never narrows its
+                # peers' rounds.
+                stopped, prompts, level, tokens = True, [], top, 0
+            else:
+                prompts, level, tokens = message.prompts, message.level, message.tokens
+            if self.lockstep_group is not None:
+                flags[0], flags[1], flags[3] = bool(prompts), not stopped, tokens
+                flags[2] = level if level < top else -1
+                dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=self.lockstep_group)
+                any_prompts, any_running = bool(flags[0]), bool(flags[1])
+                level = int(flags[2]) if flags[2] >= 0 else top
+                tokens = int(flags[3])
+            else:
+                any_prompts, any_running = bool(prompts), not stopped
+            if not any_running:
+                return
+            result = RoundResult(None, None, None, 0, 0.0)
+            if any_prompts:
+                if not stopped:
+                    answers.put(RoundStarted(level))
+                start = time.perf_counter()
+                self._ready_wait = 0.0
+                # A CUDA graph runs on the SMs of the stream it was captured on, whatever
+                # stream replays it. So picking the level's graph set picks its SMs. Every
+                # round launches on the same stream, so the caching allocator's blocks for
+                # eager work such as sampling are shared by all levels.
+                self.context.cuda_graph_set = (
+                    None if level == top else self.sm_levels[level].sm_count
+                )
+                with torch.cuda.stream(self.sm_levels[-1].stream):
+                    if prompts:
+                        result.first_tokens, result.commit, result.scores = self._prefill(prompts)
+                    else:
+                        self._reset_rows(self.controller.dummy_forward)
+                        self._wait_for_forward()
+                result.tokens = tokens
+                result.seconds = time.perf_counter() - start - self._ready_wait
+            if not stopped:
+                answers.put(result)
+
+    def _reset_rows(self, step=None) -> None:
+        """Clear the context's rows but keep recurrent-state slots, which the engine owns."""
+        context = self.context
+        if context.is_hybrid_model:
+            context.mamba_metadata.request_to_mamba_state_idx.fill_(-1)
+        if step is None:
+            context.reset(preserve_prefix_cache=True)
+        else:
+            step()
+
+    def _prefill(self, prompts):
+        """Compute `prompts` (`PlannedPrompt`s) in one forward.
+
+        Returns their first tokens, the prefix-cache states to commit, and the first-token
+        scores."""
+        context = self.context
+        controller = self.controller
+        self._reset_rows()
+        # Wait until the engine has set up new pages and committed earlier prefix-cache states.
+        start = time.perf_counter()
+        self._ready.synchronize()
+        self._ready_wait = time.perf_counter() - start
+        for prompt in prompts:
+            request = DynamicInferenceRequest(
+                request_id=prompt.request_id,
+                prompt_tokens=torch.as_tensor(prompt.prompt_tokens, device="cuda"),
+                sampling_params=prompt.sampling_params,
+                block_size_tokens=context.block_size_tokens,
+                enable_prefix_caching=context.enable_prefix_caching,
+                precomputed_block_hashes=prompt.block_hashes,
+            )
+            # Resume where the request's earlier chunks stopped.
+            request.finished_chunk_token_count = prompt.start
+            request.remaining_prompt_tokens = request.prompt_tokens[prompt.start :]
+            request.num_matched_prefix_blocks = prompt.matched_prefix_blocks
+            context.add_request(request, prompt.plan.chunk_length, plan=prompt.plan)
+        inputs, positions, _ = controller._dynamic_step_context_init()
+        controller._dynamic_step_forward_logits(inputs, positions)
+        self._wait_for_forward()
+        commit = self._collect_cache_states()
+        controller._dynamic_step_sample_logits()
+        first_tokens = controller._sampled_tokens_cuda[: len(prompts)].tolist()
+        return first_tokens, commit, self._first_token_scores(len(prompts))
+
+    def _wait_for_forward(self) -> None:
+        """Wait on the host until the forward and its collectives finish."""
+        self._forward_done.record()
+        self._forward_done.synchronize()
+
+    def _first_token_scores(self, count):
+        """Return the log-prob and top-n log-probs of each request's sampled token.
+
+        Returns None when no request asked for them. Otherwise returns one
+        `(log_prob, top_n)` entry per request, where `top_n` is a `(log_probs, token_ids)`
+        pair of lists, or None. The engine ignores entries for prompt chunks that are not
+        the last.
+        """
+        controller = self.controller
+        return_log_probs, return_top_n = controller._dynamic_step_log_probs_bookkeeping()
+        if not (return_log_probs or return_top_n):
+            return None
+        log_probs, log_probs_tensor = controller._dynamic_step_calculate_log_probs()
+        top_n = (
+            controller._dynamic_step_calculate_top_n_logprobs(log_probs_tensor)
+            if return_top_n
+            else None
+        ) or {}
+        scores = []
+        for row in range(count):
+            row_top = top_n.get(row)
+            if row_top:
+                values, indices = row_top[-1]
+                row_top = (values.tolist(), indices.tolist())
+            scores.append((log_probs[row][-1], row_top or None))
+        return scores
+
+    def _collect_cache_states(self):
+        """Return the prefix-cache states this forward extracted, for the engine to commit."""
+        context = self.context
+        metadata = context.mamba_metadata
+        if not isinstance(metadata, PrefixCachedMambaMetadata):
+            return [], [], [], []
+        intermediate_bids, src_offsets, eos_bids, eos_rows = metadata.collect_commit_records(
+            context
+        )
+        eos_live_slots = metadata.request_to_mamba_state_idx[
+            torch.tensor(eos_rows, dtype=torch.int64)
+        ].tolist()
+        metadata.clear_intermediate_state(context)
+        return intermediate_bids, src_offsets, eos_bids, eos_live_slots
