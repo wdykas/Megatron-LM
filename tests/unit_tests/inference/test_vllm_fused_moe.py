@@ -593,6 +593,20 @@ class TestLaunchConfigs:
                     for field in ('BLOCK_SIZE_M', 'BLOCK_SIZE_N', 'BLOCK_SIZE_K', 'num_warps'):
                         assert cfg[field] & (cfg[field] - 1) == 0, (key, cfg)
 
+    def test_grid_limit_keeps_the_tile_config(self, monkeypatch):
+        module = importlib.import_module("megatron.core.inference.moe.vllm_fused_moe")
+        monkeypatch.setattr(module, "_get_device_capability", lambda device: (10, 3))
+        monkeypatch.setattr(module, "_get_num_sms", lambda device: 148)
+        for hint, blocks in ((31, None), (32, 24), (512, 24), (1024, 2), (2048, 2), (2049, None)):
+            fc1, fc2 = module._get_launch_configs(hint, 256, 10, 4096, 768, "cuda")
+            for config in (fc1, fc2):
+                assert config.pop("max_grid_size", None) == (148 * blocks if blocks else None)
+                assert config == module._get_default_config(hint, 256, 10)
+        monkeypatch.setattr(module, "_get_device_capability", lambda device: (9, 0))
+        assert (
+            "max_grid_size" not in module._get_launch_configs(2048, 256, 10, 4096, 768, "cuda")[0]
+        )
+
     def test_lookup_matches_device_shape_and_hint(self, monkeypatch):
         from megatron.core.inference.moe.vllm_fused_moe import (
             _get_default_config,

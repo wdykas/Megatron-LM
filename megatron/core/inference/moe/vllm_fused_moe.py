@@ -40,7 +40,7 @@ from megatron.core.inference.moe.permute import (
     compute_expert_offsets,
     compute_local_tokens_per_expert,
 )
-from megatron.core.inference.moe.vllm_fused_moe_configs import TUNED_CONFIGS
+from megatron.core.inference.moe.vllm_fused_moe_configs import TUNED_CONFIGS, TUNED_GRID_LIMITS
 from megatron.core.transformer.moe.ep_invariant_combine import (
     EPInvariantCombineArgs,
     expert_tp_fold,
@@ -124,13 +124,21 @@ def _get_launch_configs(
 
     Uses a measured TUNED_CONFIGS entry (vllm_fused_moe_configs.py) for this device
     and expert shape when one covers M, else _get_default_config for both GEMMs.
+    Matching grid-limit entries bound the number of CTAs independently of the tile shape.
     """
     key = (_get_device_capability(device), num_local_experts, N, K, top_k)
     for max_tokens, fc1_config, fc2_config in TUNED_CONFIGS.get(key, ()):
         if M <= max_tokens:
-            return dict(fc1_config), dict(fc2_config)
-    config = _get_default_config(M=M, E=num_local_experts, top_k=top_k)
-    return config, dict(config)
+            fc1, fc2 = dict(fc1_config), dict(fc2_config)
+            break
+    else:
+        config = _get_default_config(M=M, E=num_local_experts, top_k=top_k)
+        fc1, fc2 = config, dict(config)
+    for lower, upper, blocks_per_sm in TUNED_GRID_LIMITS.get(key, ()):
+        if lower <= M <= upper:
+            fc1['max_grid_size'] = fc2['max_grid_size'] = blocks_per_sm * _get_num_sms(device)
+            break
+    return fc1, fc2
 
 
 @lru_cache(maxsize=None)
@@ -769,6 +777,9 @@ def _invoke_fused_moe_kernel(
     M = A.size(0)
     num_tokens = M * top_k
 
+    # Surplus CTAs only read the padded count and exit. The grid-stride loop
+    # still visits every tile when a rank receives more tokens than its hint.
+    grid_size = min(grid_size, config.get('max_grid_size', grid_size))
     _fused_moe_kernel[(grid_size,)](
         A,
         B,

@@ -114,6 +114,9 @@ def _count_routes(
     GROUP: tl.constexpr,
 ):
     group = tl.program_id(0)
+    # The prefix pass masks these groups using the same device-side count.
+    if group * GROUP >= tl.load(VALID):
+        return
     pos = tl.arange(0, GROUP * PAD_WIDTH)
     row = group * GROUP + pos // PAD_WIDTH
     slot = pos % PAD_WIDTH
@@ -139,6 +142,8 @@ def _tile_for_token_hint(hint, row_tiles: tl.constexpr):
 def _remaining_rows(
     COUNTS,
     PROPOSALS,
+    VALID,
+    GROUP: tl.constexpr,
     ROOM,
     TOTAL,
     RANK_COUNTS,
@@ -154,8 +159,9 @@ def _remaining_rows(
 ):
     expert = tl.program_id(0)
     group = tl.arange(0, PAD)
+    live_groups = tl.minimum(GROUPS, tl.cdiv(tl.load(VALID), GROUP))
     offset = group * EXPERTS + expert
-    baseline = tl.sum(tl.load(COUNTS + offset, group < GROUPS, other=0))
+    baseline = tl.sum(tl.load(COUNTS + offset, group < live_groups, other=0))
     if RANKS:
         rank = tl.arange(0, RANK_PAD)
         hint = tl.load(RANK_COUNTS + rank, rank < RANKS, other=0) * RANKS
@@ -168,11 +174,11 @@ def _remaining_rows(
         )
     else:
         spare = (TILE - baseline % TILE) % TILE
-    proposals = tl.load(PROPOSALS + offset, group < GROUPS, other=0)
+    proposals = tl.load(PROPOSALS + offset, group < live_groups, other=0)
     if TOTAL is not None:
         tl.store(TOTAL + expert, baseline + tl.minimum(spare, tl.sum(proposals, 0)))
     earlier = tl.cumsum(proposals) - proposals
-    tl.store(ROOM + offset, tl.maximum(spare - earlier, 0), group < GROUPS)
+    tl.store(ROOM + offset, tl.maximum(spare - earlier, 0), group < live_groups)
 
 
 @triton.jit
@@ -207,6 +213,15 @@ def _admit(
     GROUP: tl.constexpr,
 ):
     group = tl.program_id(0)
+    if group * GROUP >= tl.load(VALID):
+        lanes = tl.arange(0, GROUP * WIDTH_PAD)
+        token = group * GROUP + lanes // WIDTH_PAD
+        rank = lanes % WIDTH_PAD
+        addr = token * WIDTH + rank
+        mask = (token < ROWS) & (rank < WIDTH)
+        tl.store(OUT_IDS + addr, -1, mask)
+        tl.store(OUT_WEIGHTS + addr, 0.0, mask)
+        return
     pos = tl.arange(0, GROUP * EXTRA_PAD)
     row = group * GROUP + pos // EXTRA_PAD
     slot = BASE + pos % EXTRA_PAD
@@ -375,6 +390,8 @@ def admit_decode_routes(
         _remaining_rows[(num_experts,)](
             counts,
             proposals,
+            valid_tokens,
+            group,
             room,
             total,
             rank_counts,

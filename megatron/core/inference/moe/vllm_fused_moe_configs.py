@@ -87,3 +87,7 @@ TUNED_CONFIGS = {
         (8192, _config(128, 256, 64, 8, 4), _config(128, 256, 64, 8, 4)),
     ),
 }
+
+# Inclusive decode-token ranges and maximum thread blocks per SM for each projection.
+# The native grid-stride loop covers the full device-side padded row count at any limit.
+TUNED_GRID_LIMITS = {((10, 3), 256, 4096, 768, 10): ((32, 1023, 24), (1024, 2048, 2))}
