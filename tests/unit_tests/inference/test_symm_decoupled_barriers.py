@@ -1,9 +1,10 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""The symmetric-memory collectives give bitwise-identical results whether they
-synchronize inside every block or in separate one-block barrier kernels
-(``decoupled_barriers=True``), and fail instead of waiting forever for a peer that never
-arrives."""
+"""Tests for the symmetric-memory collectives with ``decoupled_barriers=True``, which sync
+in separate barrier kernels instead of inside every block.
+
+They check that results are bitwise identical in both modes, and that a barrier fails
+instead of waiting forever for a peer that never arrives."""
 
 import datetime
 import os
@@ -112,6 +113,21 @@ def test_decoupled_barriers_setting():
     finally:
         SymmetricMemoryManager.set_decoupled_barriers(False)
     assert SymmetricMemoryManager.decoupled_barriers() is False
+
+
+def test_symmetric_collectives_required_only_while_inference_is_active():
+    """Symmetric collectives are required only in inference with decoupled barriers."""
+    from megatron.core.inference.utils import InferenceMode, symmetric_collectives_required
+
+    SymmetricMemoryManager.set_decoupled_barriers(True)
+    try:
+        assert not symmetric_collectives_required()
+        with InferenceMode.active():
+            assert symmetric_collectives_required()
+    finally:
+        SymmetricMemoryManager.set_decoupled_barriers(False)
+    with InferenceMode.active():
+        assert not symmetric_collectives_required()
 
 
 def test_decoupled_barrier_fails_when_a_peer_never_arrives():

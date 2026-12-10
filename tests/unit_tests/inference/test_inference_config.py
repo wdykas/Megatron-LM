@@ -732,6 +732,35 @@ def test_shortcut_overlap_parallelism_validation():
             config.validate_shortcut_moe_model(candidate)
 
 
+def test_symm_mem_decoupled_barriers_validation():
+    """At TP>1 decoupled barriers need every layer TP collective in symmetric memory."""
+    model_config = TransformerConfig(
+        num_layers=2,
+        hidden_size=128,
+        num_attention_heads=4,
+        transformer_impl="inference_optimized",
+        normalization="RMSNorm",
+        add_bias_linear=False,
+        tensor_model_parallel_size=2,
+        sequence_parallel=True,
+    )
+    config = InferenceConfig(symm_mem_decoupled_barriers=True, verbose=False)
+    config.validate_symm_mem_decoupled_barriers(model_config)
+    config.validate_symm_mem_decoupled_barriers(
+        dataclasses.replace(model_config, tensor_model_parallel_size=1, sequence_parallel=False)
+    )
+    for message, overrides in {
+        "inference_optimized": dict(transformer_impl="transformer_engine"),
+        "Triton NVLS": dict(inference_disable_triton_nvls_kernels=True),
+        "batch-invariant": dict(batch_invariant_mode=True),
+    }.items():
+        candidate = dataclasses.replace(model_config)
+        for name, value in overrides.items():
+            setattr(candidate, name, value)
+        with pytest.raises(ValueError, match=message):
+            config.validate_symm_mem_decoupled_barriers(candidate)
+
+
 def test_shortcut_overlap_setup_validation():
     assert not InferenceSetupConfig().inference_shortcut_moe_overlap
     InferenceSetupConfig(

@@ -205,6 +205,7 @@ class DynamicInferenceEngine(
             validate_inference_cpu_affinity()
 
         # Process-wide, and set before graph capture: it applies to every engine built after.
+        inference_config.validate_symm_mem_decoupled_barriers(model_config)
         SymmetricMemoryManager.set_decoupled_barriers(inference_config.symm_mem_decoupled_barriers)
         if inference_config.inference_shortcut_moe_overlap:
             inference_config.validate_shortcut_moe_model(model_config)

@@ -12,6 +12,7 @@ from typing import Any, Optional
 
 import torch
 
+from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.utils import accepts_parameter, get_model_config
 
 try:
@@ -147,6 +148,19 @@ class InferenceMode:
             yield
         finally:
             cls.unset_active()
+
+
+def symmetric_collectives_required() -> bool:
+    """Return whether inference collectives inside the layers must avoid the NCCL fallback.
+
+    True while inference runs with decoupled barriers. Collectives can then wait on peer GPUs
+    from two streams at once (the shortcut MoE overlap), and an NCCL collective would hold
+    SMs while it waits. That only happens inside the layer loop, so only the layers'
+    collectives check this. The embedding all-reduce and the output layer's gather run
+    while the forward is joined on one stream, and keep NCCL. False outside inference, so
+    training keeps its own collectives.
+    """
+    return InferenceMode.is_active() and SymmetricMemoryManager.decoupled_barriers()
 
 
 class DeferredFullGC:

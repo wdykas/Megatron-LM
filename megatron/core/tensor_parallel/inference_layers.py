@@ -19,6 +19,7 @@ from megatron.core.inference.communication.torch_symm_triton import (
 from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
 from megatron.core.inference.quantization.utils import mm_mxfp8
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
+from megatron.core.inference.utils import symmetric_collectives_required
 from megatron.core.model_parallel_config import ModelParallelConfig
 from megatron.core.ops.collectives.ordered_reduce import (
     ordered_reduce_scatter_shards,
@@ -247,6 +248,7 @@ class InferenceLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
             return symm_mem_buffer["tensor"]
         else:
             # revert to torch dist (NCCL) all gather
+            check_nccl_fallback("all-gather", x)
             x, _ = gather_along_first_dim(x, process_group=self.tp_group)
             return x
 
@@ -393,6 +395,7 @@ class InferenceColumnParallelLinear(TEColumnParallelLinear):
             )
             return symm_mem_buffer["tensor"]
         else:
+            check_nccl_fallback("all-gather", x)
             x, _ = gather_along_first_dim(x, process_group=self.tp_group)
             return x
 
@@ -536,6 +539,7 @@ class InferenceRowParallelLinear(TERowParallelLinear):
                 return residual
         else:
             # revert to torch dist (NCCL) reduce-scatter
+            check_nccl_fallback("reduce-scatter", x)
             x = _apply_linear(x, self.weight, self.config)
             x, _ = reduce_scatter_along_first_dim(x, tp_group=self.tp_group)
         return x
@@ -619,6 +623,7 @@ def inference_all_gather_from_tensor_model_parallel_region(
     tp_group: torch.distributed.ProcessGroup,
     config: TransformerConfig,
     barrier_before: bool = False,
+    nccl_fallback: bool = True,
 ) -> torch.Tensor:
     """NVLS-optimized all-gather along the last dimension, with NCCL fallback.
 
@@ -633,6 +638,10 @@ def inference_all_gather_from_tensor_model_parallel_region(
     ``barrier_before`` is forwarded to `multimem_all_gather`: pass ``True`` when
     this all-gather directly follows another all-gather on the shared symmetric
     buffer so it barriers before overwriting the previous contents.
+
+    ``nccl_fallback=False`` raises instead of falling back to NCCL. Callers inside the
+    layers pass it under `symmetric_collectives_required`. The logits and MTP gathers run
+    while the forward is joined on one stream, so they keep the fallback.
     """
     tp_size = dist.get_world_size(tp_group)
     if tp_size == 1:
@@ -658,7 +667,22 @@ def inference_all_gather_from_tensor_model_parallel_region(
             tensor_list = symm_mem_buffer["tensor"].chunk(tp_size, dim=0)
             return torch.cat(tensor_list, dim=-1).contiguous()
 
+    if not nccl_fallback:
+        raise RuntimeError(
+            f"No symmetric-memory TP all-gather for a {tuple(x.shape)} {x.dtype} tensor"
+        )
     return gather_from_tensor_model_parallel_region(x, group=tp_group)
+
+
+def check_nccl_fallback(collective: str, x: torch.Tensor) -> None:
+    """Raise if inference is about to fall back to NCCL but must not.
+
+    See `symmetric_collectives_required`.
+    """
+    if symmetric_collectives_required():
+        raise RuntimeError(
+            f"No symmetric-memory TP {collective} for a {tuple(x.shape)} {x.dtype} tensor"
+        )
 
 
 def inference_reduce_scatter_to_sequence_parallel_region(
@@ -719,4 +743,5 @@ def inference_reduce_scatter_to_sequence_parallel_region(
             multimem_reduce_scatter(output, symm_mem_buffer["tensor"], symm_mem_buffer["handle"])
             return output
 
+    check_nccl_fallback("reduce-scatter", x)
     return reduce_scatter_to_sequence_parallel_region(x.contiguous(), group=tp_group)

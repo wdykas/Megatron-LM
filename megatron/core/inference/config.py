@@ -951,6 +951,23 @@ class InferenceConfig:
     inference_shortcut_moe_overlap: bool = False
     """Overlap routed Shortcut MoE work with the ordinary predecessor forward."""
 
+    def validate_symm_mem_decoupled_barriers(self, model_config) -> None:
+        """With decoupled barriers, the layers' TP collectives may not fall back to NCCL
+        (see `symmetric_collectives_required`), so at TP>1 they must all run in symmetric
+        memory."""
+        if not self.symm_mem_decoupled_barriers or model_config.tensor_model_parallel_size == 1:
+            return
+        if model_config.transformer_impl != "inference_optimized":
+            raise ValueError(
+                "symm_mem_decoupled_barriers with TP>1 requires "
+                "transformer_impl='inference_optimized'"
+            )
+        if model_config.inference_disable_triton_nvls_kernels:
+            raise ValueError("symm_mem_decoupled_barriers with TP>1 requires Triton NVLS kernels")
+        if model_config.batch_invariant_mode:
+            # Batch-invariant mode runs the TP reduce-scatter in NCCL.
+            raise ValueError("symm_mem_decoupled_barriers with TP>1 rejects batch-invariant mode")
+
     def validate_shortcut_moe_model(self, model_config) -> None:
         """Validate model compatibility before engine setup and CUDA graph capture."""
         if not self.inference_shortcut_moe_overlap:
