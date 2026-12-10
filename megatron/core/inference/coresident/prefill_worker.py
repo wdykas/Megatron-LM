@@ -156,11 +156,12 @@ def check_supported(model_config, config: InferenceConfig, pgs: ProcessGroupColl
         raise ValueError("Co-resident prefill does not support speculative decoding")
     if not config.enable_prefix_caching:
         raise ValueError("Co-resident prefill requires prefix caching")
-    if any(group.size() > 1 for group in (pgs.tp, pgs.pp, pgs.expt_tp)):
-        # Tensor parallelism is not built yet: its sequence-parallel gather before the output
-        # layer (and the embedding's all-reduce with learned position embeddings) runs in NCCL.
+    if pgs.pp.size() > 1 or pgs.expt_tp.size() > 1:
+        raise ValueError("Co-resident prefill requires pipeline and expert tensor parallelism of 1")
+    if pgs.tp.size() > 1 and model_config.moe_enable_routing_replay:
+        # The routing record's gather across tensor-parallel ranks runs in NCCL.
         raise ValueError(
-            "Co-resident prefill requires tensor, pipeline and expert tensor parallelism of 1"
+            "Co-resident prefill does not support MoE routing replay with tensor parallelism"
         )
     if model_config.moe_shared_expert_overlap:
         # Its side stream (`SharedExpertMLP.stream`) is shared by the whole process and lies
@@ -176,11 +177,11 @@ def check_supported(model_config, config: InferenceConfig, pgs: ProcessGroupColl
             "Co-resident prefill does not support the batch-invariant and EP-invariant "
             "reductions, whose kernels synchronize inside every block"
         )
-    if pgs.ep.size() > 1:
+    if pgs.ep.size() > 1 or pgs.tp.size() > 1:
         if model_config.inference_disable_triton_nvls_kernels:
             raise ValueError(
-                "Co-resident prefill with expert parallelism requires the symmetric-memory "
-                "collectives (Triton NVLS kernels)"
+                "Co-resident prefill with expert or tensor parallelism requires the "
+                "symmetric-memory collectives (Triton NVLS kernels)"
             )
 
 

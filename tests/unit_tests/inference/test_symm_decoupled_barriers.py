@@ -1,8 +1,10 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""The symmetric-memory collectives give bitwise-identical results whether they
-synchronize inside every block or in separate one-block barrier kernels
-(``decoupled_barriers=True``), and fail instead of waiting forever for a peer that never
+"""Tests for the symmetric-memory collectives with ``decoupled_barriers=True``, which sync
+in separate barrier kernels instead of inside every block.
+
+They check that results are bitwise identical in both modes and survive peers' next
+collectives, and that a barrier fails instead of waiting forever for a peer that never
 arrives."""
 
 import datetime
@@ -94,6 +96,37 @@ class TestDecoupledBarriers:
             for key in coupled:
                 assert torch.equal(coupled[key], decoupled[key]), key
 
+    def test_sequence_parallel_gather_survives_next_all_gather(self):
+        """Checks that a sequence-parallel gather stays intact while peers run their next
+        all-gather on the shared buffer, however late this rank reads it."""
+        from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
+        from megatron.core.inference.thread_state import thread_state_scope
+        from megatron.core.tensor_parallel.inference_layers import (
+            symmetric_gather_from_sequence_parallel_region,
+        )
+
+        rank, ws, group = dist.get_rank(), dist.get_world_size(), dist.group.WORLD
+        if ws < 2:
+            pytest.skip("requires 2 or more GPUs (torchrun)")
+        with thread_state_scope("sequence-parallel-gather-test"):
+            SymmetricMemoryManager.set_decoupled_barriers(True)
+            buf = SymmetricMemoryManager.get_buffer("tp", process_group=group, size_mb=16)
+            if buf.symm_mem_hdl is None:
+                pytest.skip(buf.init_failure_reason)
+            x = torch.full((4, 1, H), rank + 1, dtype=torch.bfloat16, device="cuda")
+            gathered = symmetric_gather_from_sequence_parallel_region(x, group)
+            if rank == 0:
+                # Hold rank 0 back while the others start their next all-gather.
+                torch.cuda._sleep(1 << 30)
+            seen = gathered.clone()
+            out = buf.maybe_get_tensor([4 * ws, 1, H], dtype=torch.bfloat16)["tensor"]
+            C.multimem_all_gather(out, -x, buf.symm_mem_hdl, decoupled_barriers=True)
+            torch.cuda.synchronize()
+            SymmetricMemoryManager.destroy("tp")
+            SymmetricMemoryManager.set_decoupled_barriers(False)
+        expected = torch.arange(1, ws + 1, dtype=torch.bfloat16, device="cuda")
+        assert torch.equal(seen, expected.repeat_interleave(4)[:, None, None].expand(-1, 1, H))
+
 
 def test_decoupled_barriers_setting_is_per_thread_state():
     from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
@@ -108,6 +141,23 @@ def test_decoupled_barriers_setting_is_per_thread_state():
     assert SymmetricMemoryManager.decoupled_barriers() is False
     with thread_state_scope("decode"):
         SymmetricMemoryManager.set_decoupled_barriers(False)
+
+
+def test_symmetric_collectives_required_only_while_inference_is_active():
+    """Checks that symmetric collectives are required only while an engine is active.
+
+    A trainer sharing the thread of a suspended engine keeps using NCCL."""
+    from megatron.core.inference.thread_state import thread_state_scope
+    from megatron.core.inference.utils import InferenceMode, symmetric_collectives_required
+
+    with thread_state_scope("required-test"):
+        SymmetricMemoryManager.set_decoupled_barriers(True)
+        assert not symmetric_collectives_required()
+        with InferenceMode.active():
+            assert symmetric_collectives_required()
+        SymmetricMemoryManager.set_decoupled_barriers(False)
+        with InferenceMode.active():
+            assert not symmetric_collectives_required()
 
 
 def test_decoupled_barrier_fails_when_a_peer_never_arrives():

@@ -546,6 +546,7 @@ def test_rejects_unsupported_configurations():
         inference_moe_token_dispatcher_type="nvls",
         moe_shared_expert_overlap=False,
         num_moe_experts=8,
+        moe_enable_routing_replay=False,
     )
     config = InferenceConfig(enable_prefix_caching=True)
     check_supported(supported, config, pgs)
@@ -569,24 +570,36 @@ def test_rejects_unsupported_configurations():
         check_supported(
             supported, InferenceConfig(enable_prefix_caching=True, num_speculative_tokens=2), pgs
         )
-    for name in ("tp", "pp", "expt_tp"):
+    for name in ("pp", "expt_tp"):
         with pytest.raises(ValueError, match="parallelism of 1"):
             parallel = types.SimpleNamespace(**{**vars(pgs), name: _Group(2)})
             check_supported(supported, config, parallel)
-    # With expert parallelism every collective must run in symmetric memory.
-    expert_parallel = types.SimpleNamespace(**{**vars(pgs), "ep": _Group(2)})
-    check_supported(supported, config, expert_parallel)
-    with pytest.raises(ValueError, match="symmetric-memory collectives"):
-        disabled = {**vars(supported), "inference_disable_triton_nvls_kernels": True}
-        check_supported(types.SimpleNamespace(**disabled), config, expert_parallel)
+    # With tensor or expert parallelism every collective must run in symmetric memory.
+    for name in ("ep", "tp"):
+        parallel = types.SimpleNamespace(**{**vars(pgs), name: _Group(2)})
+        check_supported(supported, config, parallel)
+        with pytest.raises(ValueError, match="symmetric-memory collectives"):
+            disabled = {**vars(supported), "inference_disable_triton_nvls_kernels": True}
+            check_supported(types.SimpleNamespace(**disabled), config, parallel)
     # MoE models use the NVLS token dispatcher at every parallelism.
     with pytest.raises(ValueError, match="NVLS MoE token dispatcher"):
         nccl = {**vars(supported), "inference_moe_token_dispatcher_type": "nccl"}
         check_supported(types.SimpleNamespace(**nccl), config, pgs)
+    tensor_parallel = types.SimpleNamespace(**{**vars(pgs), "tp": _Group(2)})
+    # A dense model has no token dispatcher.
+    dense = dict(num_moe_experts=None, inference_moe_token_dispatcher_type="nccl")
+    check_supported(types.SimpleNamespace(**{**vars(supported), **dense}), config, tensor_parallel)
+    with pytest.raises(ValueError, match="routing replay"):
+        check_supported(
+            types.SimpleNamespace(**{**vars(supported), "moe_enable_routing_replay": True}),
+            config,
+            tensor_parallel,
+        )
 
     # Groups wider than 32 ranks are allowed. Green contexts already need PyTorch 2.12,
     # whose symmetric-memory barrier reaches every rank.
-    check_supported(supported, config, types.SimpleNamespace(**{**vars(pgs), "ep": _Group(64)}))
+    for name in ("ep", "tp"):
+        check_supported(supported, config, types.SimpleNamespace(**{**vars(pgs), name: _Group(64)}))
 
 
 class _Group:

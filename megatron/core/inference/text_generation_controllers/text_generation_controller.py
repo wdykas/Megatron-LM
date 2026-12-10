@@ -5,6 +5,7 @@ import concurrent
 import copy
 import functools
 import logging
+import math
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, OrderedDict, Tuple, Union
@@ -29,6 +30,7 @@ from megatron.core.inference.model_inference_wrappers.abstract_model_inference_w
     AbstractModelInferenceWrapper,
 )
 from megatron.core.inference.sampling_params import SamplingParams
+from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.inference.text_generation_controllers.mtp_controller_mixin import (
     MTPControllerMixin,
 )
@@ -438,6 +440,14 @@ class TextGenerationController(MTPControllerMixin):
             context.logits_output_buffer = self._all_logits_cuda
         else:
             self._all_logits_cuda = None
+        tp_group = self.inference_wrapped_model.tp_group
+        if context.config.symm_mem_decoupled_barriers and get_pg_size(tp_group) > 1:
+            # The logits all-gather uses the symmetric "tp" buffer and cannot fall back to
+            # NCCL. Size the buffer for the largest step now, before graph capture.
+            nbytes = max_logits * self.vocab_size * logits_dtype.itemsize
+            SymmetricMemoryManager.get_buffer(
+                "tp", process_group=tp_group, size_mb=math.ceil(nbytes / (1 << 20))
+            )
         self._async_sched_forward = AsyncScheduleForwardState()
         # This buffer has a stable address across legacy, no-overlap, overlap,
         # and MTP routing. Sampling producers must copy into it rather than rebind it.

@@ -12,6 +12,7 @@ from typing import Any, Optional
 
 import torch
 
+from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.inference.thread_state import ThreadScopedMeta, get_thread_state
 from megatron.core.utils import accepts_parameter, get_model_config
 
@@ -167,6 +168,17 @@ class InferenceMode:
             yield
         finally:
             cls.unset_active()
+
+
+def symmetric_collectives_required() -> bool:
+    """Return whether this thread's collectives must avoid the NCCL fallback.
+
+    True for co-resident inference. Its prefill and decode use decoupled barriers so that
+    neither holds SMs while waiting on peer GPUs, and an NCCL collective would hold them.
+    False while the engine is suspended, so a trainer on the same thread keeps its own
+    collectives.
+    """
+    return InferenceMode.is_active() and SymmetricMemoryManager.decoupled_barriers()
 
 
 class DeferredFullGC:
