@@ -14,12 +14,17 @@ import os
 import sys
 from argparse import ArgumentParser
 
-import torch
-import torch.distributed as dist
-
 sys.path.append(
     os.path.abspath(os.path.join(os.path.dirname(__file__), os.path.pardir, os.path.pardir))
 )
+
+from megatron.inference.host_memory import keep_mimalloc_off_huge_pages
+
+# Has to run before torch is imported.
+keep_mimalloc_off_huge_pages()
+
+import torch
+import torch.distributed as dist
 
 from megatron.core.inference.apis import MegatronAsyncLLM, ServeConfig
 from megatron.core.inference.bind_address import resolve_bind_host

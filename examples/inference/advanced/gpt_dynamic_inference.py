@@ -11,6 +11,11 @@ import warnings
 from collections import defaultdict
 from typing import Dict, List, Optional
 
+from megatron.inference.host_memory import keep_mimalloc_off_huge_pages
+
+# Has to run before torch is imported.
+keep_mimalloc_off_huge_pages()
+
 import torch
 from tqdm import tqdm
 

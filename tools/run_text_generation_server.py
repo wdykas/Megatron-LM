@@ -9,6 +9,11 @@ from contextlib import nullcontext
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), os.path.pardir)))
 
+from megatron.inference.host_memory import keep_mimalloc_off_huge_pages
+
+# Has to run before torch is imported.
+keep_mimalloc_off_huge_pages()
+
 import torch
 
 from megatron.core.inference.contexts import StaticInferenceContext

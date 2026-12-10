@@ -25,6 +25,7 @@ The legacy static engine is deprecated. New work should target the dynamic path 
 - [Async Scheduling](#async-scheduling)
 - [Streaming](#streaming)
 - [OpenAI-Compatible HTTP Server](#openai-compatible-http-server)
+- [Huge Pages on the Host](#huge-pages-on-the-host)
 - [Weight Refit and Resharding for RL](#weight-refit-and-resharding-for-rl)
 - [Multimodal (Vision-Language) Inference](#multimodal-vision-language-inference)
 - [Disaggregated Prefill and Decode](#disaggregated-prefill-and-decode)
@@ -807,6 +808,26 @@ print(resp.choices[0].message.content)
 > The dynamic server returns `"model": "EMPTY"` and does *not*
 > validate the request `model` field. You can pass anything you like. Refer to
 > [Known Limitations](#known-limitations).
+
+---
+
+## Huge Pages on the Host
+
+On some platforms, such as Linux on aarch64, PyTorch's CPU allocator and pyarrow
+use mimalloc, which by default marks its memory for transparent huge pages. On
+nodes where THP is set to `madvise`, the kernel's `khugepaged` thread later
+collapses that memory, and it holds the process's memory-map lock while it
+copies. An engine thread that touches new memory in the meantime sleeps for tens
+of milliseconds. With expert parallelism every GPU then waits for that one rank.
+
+The inference launchers (`examples/inference/launch_inference_server.py`,
+`examples/inference/offline_inference.py`,
+`examples/inference/advanced/gpt_dynamic_inference.py`, and the
+`tools/run_*text_generation_server.py` servers) avoid this by setting
+`MIMALLOC_ARENA_EAGER_COMMIT=0` before they import torch. mimalloc then never
+marks its memory. A value you set yourself is kept, and the setting does nothing
+where mimalloc is not used. If you start the engine from your own script, set
+`MIMALLOC_ARENA_EAGER_COMMIT=0` in the environment before Python starts.
 
 ---
 

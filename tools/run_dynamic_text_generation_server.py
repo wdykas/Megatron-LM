@@ -18,6 +18,11 @@ _EXAMPLES_MULTIMODAL = os.path.join(_REPO_ROOT, "examples", "multimodal")
 if _EXAMPLES_MULTIMODAL not in sys.path:
     sys.path.append(_EXAMPLES_MULTIMODAL)
 
+from megatron.inference.host_memory import keep_mimalloc_off_huge_pages  # noqa: E402
+
+# Has to run before torch is imported.
+keep_mimalloc_off_huge_pages()
+
 import torch  # noqa: E402
 
 from examples.inference.advanced.vlm_dynamic_inference import (  # noqa: E402
