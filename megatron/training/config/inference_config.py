@@ -193,6 +193,11 @@ class InferenceSetupConfig:
     """SM counts a co-resident prefill round may be limited to while decode requests run.
     None derives them from the GPU."""
 
+    inference_coresident_prefill_ep: int | None = None
+    """Expert-parallel size of co-resident prefill. It must divide the model's
+    expert-parallel size. None uses the model's (see
+    `CoresidentConfig.prefill_expert_parallel_size`)."""
+
     # ---------------- Chunked prefill / speculation ----------------
 
     enable_chunked_prefill: bool = False
@@ -474,7 +479,10 @@ class InferenceSetupConfig:
             use_cuda_graphs_for_non_decode_steps=not self.decode_only_cuda_graphs,
             cuda_graph_all_prefills=self.inference_cuda_graph_all_prefills,
             coresident=(
-                CoresidentConfig(prefill_sms=self.inference_coresident_prefill_sms)
+                CoresidentConfig(
+                    prefill_sms=self.inference_coresident_prefill_sms,
+                    prefill_expert_parallel_size=self.inference_coresident_prefill_ep,
+                )
                 if self.inference_coresident_prefill
                 else None
             ),

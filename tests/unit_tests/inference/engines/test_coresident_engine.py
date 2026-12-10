@@ -20,7 +20,9 @@ import torch
 import torch.distributed as dist
 
 from megatron.core.inference.config import CoresidentConfig, InferenceConfig, KVCacheManagementMode
+from megatron.core.inference.coresident import expert_sharing
 from megatron.core.inference.coresident.engine import CoresidentDynamicInferenceEngine
+from megatron.core.inference.coresident.expert_sharing import check_shareable
 from megatron.core.inference.coresident.green_context import (
     green_contexts_supported,
     release_partitions,
@@ -600,6 +602,63 @@ def test_rejects_unsupported_configurations():
     # whose symmetric-memory barrier reaches every rank.
     for name in ("ep", "tp"):
         check_supported(supported, config, types.SimpleNamespace(**{**vars(pgs), name: _Group(64)}))
+    # Prefill may run at an expert-parallel size that divides decode's.
+    decode_ep4 = types.SimpleNamespace(**{**vars(pgs), "ep": _Group(4)})
+    for size in (1, 2, 4):
+        check_supported(supported, config, decode_ep4, size)
+    for size, message in ((8, "between 1 and"), (0, "between 1 and"), (3, "must divide")):
+        with pytest.raises(ValueError, match=message):
+            check_supported(supported, config, decode_ep4, size)
+    with pytest.raises(ValueError, match="MoE model"):
+        dense_model = types.SimpleNamespace(**{**vars(supported), "num_moe_experts": None})
+        check_supported(dense_model, config, decode_ep4, 2)
+    # Only BF16 expert weights can be shared.
+    for formats in (dict(_uses_mxfp8_weights=True), dict(_nvfp4_weights=object())):
+        module = types.SimpleNamespace(
+            **{"_uses_mxfp8_weights": False, "_nvfp4_weights": None, **formats}
+        )
+        with pytest.raises(ValueError, match="not built yet"):
+            check_shareable(module)
+
+
+def test_expert_sharing_checks_every_layer_before_sharing(monkeypatch):
+    """Checks that an unsupported expert layer is rejected before any layer is changed.
+
+    (regression: the check ran layer by layer, so earlier layers were already changed.)"""
+
+    def layer(**formats):
+        attributes = dict(
+            build_inference_weights=lambda: None,
+            _uses_mxfp8_weights=False,
+            _nvfp4_weights=None,
+            _EXPERT_WEIGHT_GROUPS=(("linear_fc1", "_fc1_weight"),),
+            _fc1_weight=torch.zeros(2, 4, 4),
+        )
+        return types.SimpleNamespace(**{**attributes, **formats})
+
+    supported, unsupported = layer(), layer(_uses_mxfp8_weights=True)
+    stack = supported._fc1_weight
+    monkeypatch.setattr(expert_sharing, "_grouped_experts", lambda model: [supported, unsupported])
+    with pytest.raises(ValueError, match="not built yet"):
+        expert_sharing.share_experts(model=None, block=_Group(2))
+    assert supported._fc1_weight is stack
+
+
+def test_widen_experts_rejects_experts_that_were_not_shared():
+    """Checks that `widen_experts` raises on a MoE layer whose experts were not shared.
+
+    (regression: this was a bare assert, which `python -O` removes.)"""
+    from megatron.core.transformer.moe.moe_layer import MoELayer
+
+    layer = MoELayer.__new__(MoELayer)
+    torch.nn.Module.__init__(layer)
+    layer.config = types.SimpleNamespace(num_moe_experts=8)
+    layer.experts = types.SimpleNamespace(num_local_experts=2)
+    model = torch.nn.Module()
+    model.add_module("moe", layer)
+    pg_collection = types.SimpleNamespace(ep=None)
+    with pytest.raises(ValueError, match="grouped inference experts"):
+        expert_sharing.widen_experts(model, [], pg_collection)
 
 
 class _Group:

@@ -96,8 +96,13 @@ def build_dynamic_inference_engine(
         elif not issubclass(engine_cls, CoresidentDynamicInferenceEngine):
             raise ValueError("coresident requires a CoresidentDynamicInferenceEngine subclass")
         inference_config, prefill_config = coresident_configs(inference_config)
+        coresident = inference_config.coresident
         engine_kwargs["prefill_worker"] = PrefillWorker(
-            model, tokenizer, prefill_config, inference_config.coresident.prefill_sms
+            model,
+            tokenizer,
+            prefill_config,
+            coresident.prefill_sms,
+            expert_parallel_size=coresident.prefill_expert_parallel_size,
         )
     else:
         # Set on the calling thread's state (see `thread_state`). A co-resident engine sets

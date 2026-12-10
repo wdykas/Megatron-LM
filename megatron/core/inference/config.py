@@ -508,7 +508,8 @@ class CoresidentConfig:
     The engine keeps decoding on every SM while a prefill thread computes prompts in place
     in the engine's KV and recurrent-state memory. Each prefill round is limited to a CUDA
     green context that covers some of the GPU's SMs. Prefill uses the model's weights and
-    parallelism. The inference user guide lists the requirements.
+    parallelism, but may use a smaller expert-parallel size. The inference user guide
+    lists the requirements.
 
     The engine's CUDA graphs follow the config's graph settings and serve decode only. With
     CUDA graphs on, prefill captures its own set instead: 16 evenly spaced graphs per SM
@@ -519,6 +520,12 @@ class CoresidentConfig:
     """Optional SM counts a prefill round may be limited to while decode requests run.
     A round gets the whole GPU when none run. None, or an empty list, derives the counts
     from the GPU."""
+
+    prefill_expert_parallel_size: Optional[int] = None
+    """Expert-parallel size for prefill. It must divide the model's (decode's)
+    expert-parallel size. With a smaller size, each GPU's prefill computes a superset of
+    that GPU's decode experts. Decode's expert weights are views into prefill's, so they
+    are stored once. None uses the model's expert-parallel size."""
 
 
 @dataclass

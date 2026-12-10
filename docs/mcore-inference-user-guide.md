@@ -896,8 +896,9 @@ yet covered — notably video, audio, and pipeline parallelism.
 Prefill and decode can share every GPU. The engine decodes on all SMs. Meanwhile, a prefill
 thread in the same process computes new prompts in place, in the engine's KV pages and
 recurrent-state buffers, on a CUDA green context that limits it to a share of the SMs.
-Both use the same model weights, stored once, and the same parallelism. Finished prompts
-join the decode batch without copying any state.
+Both use the same model weights, stored once, and the same parallelism, except that
+prefill may use a smaller expert-parallel size (see below). Finished prompts join the
+decode batch without copying any state.
 
 To enable it, set `InferenceConfig.coresident` to a `CoresidentConfig`. The engine returned
 by `build_dynamic_inference_engine` then runs both phases behind the usual interface,
@@ -951,6 +952,24 @@ until suspend or shutdown, it holds its thread state: the thread's CUDA work run
 engine's stream, and collectives in that state use decoupled barriers. Threads without a
 thread state share one. Build other engines while the co-resident engine is suspended, or on
 a thread with a thread state of its own (`set_thread_state`).
+
+**Prefill expert parallelism.** Prefill may use a smaller expert-parallel size than decode,
+as long as it divides decode's. Set it with `CoresidentConfig.prefill_expert_parallel_size`
+(`--inference-coresident-prefill-ep`). Let `R = decode EP / prefill EP`. Each GPU's prefill
+then computes the experts of a block of `R` neighbouring decode ranks, its own among them.
+For example, with decode EP8 and prefill EP4, `R = 2`: GPUs 0 and 1 together hold the
+experts of prefill rank 0, GPUs 2 and 3 those of prefill rank 1, and so on. Each GPU gathers
+its pair's experts into one larger stack. Prefill then runs two EP4 groups, {0, 2, 4, 6} and
+{1, 3, 5, 7}, and each GPU computes its pair's experts. Dense groups, such as
+tensor-parallel ones, keep their ranks.
+
+The weights are still stored once: decode's expert stacks and per-expert weights are views
+of the GPU's own rows in the larger stack. Expert weights take `R` times decode's memory per
+GPU, and dense weights are not duplicated. A refit must write each GPU's own experts in
+place and must not rebind them to new tensors, because the engine's CUDA graphs point at
+the shared stacks. `resume()` then gathers the block peers' rows again. On shutdown, the
+model gets back stacks of its own. Sharing covers BF16 expert stacks. MXFP8 and NVFP4
+expert weights are not supported yet.
 
 **Memory pressure.** When decoding requests outgrow the KV memory, the engine evicts some as
 usual. The prefill thread recomputes their prompt and generated tokens, and they resume.

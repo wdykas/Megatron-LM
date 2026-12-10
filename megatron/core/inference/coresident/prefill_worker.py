@@ -7,7 +7,9 @@ engine's KV and recurrent-state memory. Each round runs inside a CUDA green cont
 holds some of the GPU's SMs.
 
 The worker runs the engine's model through a copy of its module tree (see `_shared_copy`).
-The copy shares the weights, and nothing that either thread's forward changes.
+The copy shares the weights, and nothing that either thread's forward changes. With a
+smaller expert-parallel size, the copy computes with a superset of the GPU's experts, and
+the engine's experts are views into it (see `expert_sharing`).
 
 Some CUDA calls wait for every kernel in the process, including the other thread's. Those
 kernels can be collectives waiting for peer GPUs. Such calls include a device-wide
@@ -32,6 +34,15 @@ from megatron.core.inference.config import (
     CudaGraphSizingDistribution,
     InferenceConfig,
     KVCacheManagementMode,
+)
+from megatron.core.inference.coresident.expert_sharing import (
+    check_prefill_expert_parallel_size,
+    expert_stacks,
+    gather_experts,
+    prefill_layout,
+    share_experts,
+    unshare_experts,
+    widen_experts,
 )
 from megatron.core.inference.coresident.green_context import (
     halving_sm_counts,
@@ -141,8 +152,16 @@ def check_cuda_env() -> None:
         )
 
 
-def check_supported(model_config, config: InferenceConfig, pgs: ProcessGroupCollection) -> None:
+def check_supported(
+    model_config,
+    config: InferenceConfig,
+    pgs: ProcessGroupCollection,
+    prefill_expert_parallel_size: Optional[int] = None,
+) -> None:
     """Raise if co-resident prefill does not support this configuration.
+
+    `prefill_expert_parallel_size` is prefill's expert-parallel size. None means the
+    model's expert-parallel size.
 
     Every collective of either thread must use symmetric memory with decoupled barriers. An
     NCCL collective, or a symmetric-memory kernel that synchronizes inside its blocks, could
@@ -183,6 +202,10 @@ def check_supported(model_config, config: InferenceConfig, pgs: ProcessGroupColl
                 "Co-resident prefill with expert or tensor parallelism requires the "
                 "symmetric-memory collectives (Triton NVLS kernels)"
             )
+    if prefill_expert_parallel_size is not None:
+        if not model_config.num_moe_experts:
+            raise ValueError("A co-resident prefill expert-parallel size requires an MoE model")
+        check_prefill_expert_parallel_size(prefill_expert_parallel_size, pgs.ep.size())
 
 
 def _reachable(root, kind) -> list:
@@ -282,11 +305,13 @@ def _new_subgroups(partition, backend) -> dist.ProcessGroup:
     return group
 
 
-def _group_memo(collections) -> Dict[int, object]:
+def _group_memo(collections, layout: Optional[Dict[str, list]] = None) -> Dict[int, object]:
     """Return a deepcopy memo that gives the copy process groups of its own.
 
     It maps:
     - each process group of `collections` to a new group over the same ranks;
+    - each group held in a field that `layout` names to that field's partition (rank
+      tuples);
     - each collection to a new collection of the new groups.
 
     Collective over all ranks.
@@ -296,8 +321,16 @@ def _group_memo(collections) -> Dict[int, object]:
     a group outside these collections.
     """
     groups = list({id(g): g for g in _reachable(collections, dist.ProcessGroup)}.values())
+    layout = layout or {}
+    remapped_to = {}
+    for collection in collections:
+        for name, value in vars(collection).items():
+            if name in layout and isinstance(value, dist.ProcessGroup):
+                if remapped_to.setdefault(id(value), layout[name]) != layout[name]:
+                    raise RuntimeError(f"Process group of field {name} has two layouts")
     memo = {}
     for group, partition in zip(groups, _rank_lists(groups)):
+        partition = remapped_to.get(id(group), partition)
         memo[id(group)] = _new_subgroups(partition, dist.get_backend(group))
     for collection in collections:
         remapped = ProcessGroupCollection()
@@ -367,13 +400,20 @@ class PrefillWorker:
         config: The worker's config (see `coresident_configs`).
         prefill_sms: SM counts of the partitions a round may run on beside decode. None
             derives them from the GPU.
+        expert_parallel_size: The worker's expert-parallel size, which must divide the
+            model's. None uses the model's size.
     """
 
     def __init__(
-        self, model, tokenizer, config: InferenceConfig, prefill_sms: Optional[List[int]] = None
+        self,
+        model,
+        tokenizer,
+        config: InferenceConfig,
+        prefill_sms: Optional[List[int]] = None,
+        expert_parallel_size: Optional[int] = None,
     ):
         pgs = config.resolve_pg_collection()
-        check_supported(model.config, config, pgs)
+        check_supported(model.config, config, pgs, expert_parallel_size)
         check_cuda_env()
         self.decode_model = model
         self._tokenizer = tokenizer
@@ -383,11 +423,24 @@ class PrefillWorker:
         self.executor = None
         self._thread = None
 
+        # With a smaller expert-parallel size, the GPUs whose decode experts make up one
+        # prefill rank's experts share them over their own group.
+        layout, self._expert_block, self._expert_stacks, self._expert_views = {}, None, [], ()
+        if expert_parallel_size is not None and expert_parallel_size < pgs.ep.size():
+            (expert_parallel,) = _rank_lists([pgs.ep])
+            layout, blocks = prefill_layout(expert_parallel, pgs.ep.size() // expert_parallel_size)
+            self._expert_block = _new_subgroups(blocks, backend="nccl")
         collections = [pgs, *_reachable(model, ProcessGroupCollection)]
-        self._memo = _group_memo(list({id(c): c for c in collections}.values()))
+        self._memo = _group_memo(list({id(c): c for c in collections}.values()), layout)
         self._groups = [g for g in self._memo.values() if isinstance(g, dist.ProcessGroup)]
         prefill_pgs = self._memo[id(pgs)]
-        _connect(getattr(prefill_pgs, name) for name in _FORWARD_GROUPS if name in vars(pgs))
+        used = [getattr(prefill_pgs, name) for name in _FORWARD_GROUPS if name in vars(pgs)]
+        if self._expert_block is not None:
+            self._groups.append(self._expert_block)
+            used.append(self._expert_block)
+        _connect(used)
+        # All workers of the engine's expert-parallel group run their rounds in lockstep,
+        # because the engines act on each round together. This covers every prefill group.
         self._lockstep = _lockstep_group(pgs)
         self._config = replace(config, pg_collection=prefill_pgs)
 
@@ -400,19 +453,42 @@ class PrefillWorker:
         if self.model is not None:
             return
         InferenceMode.set_active()
+        if self._expert_block is not None and not self._expert_stacks:
+            self._expert_stacks = share_experts(self.decode_model, self._expert_block)
+            self._expert_views = _storage_key(expert_stacks(self.decode_model))
+            logger.info(
+                "co-resident prefill: expert-parallel size %d, %.2f GB of expert weights per "
+                "GPU (%d times decode's), shared with decode",
+                self._config.pg_collection.ep.size(),
+                sum(stack.nbytes for stack in self._expert_stacks) / 2**30,
+                self._expert_block.size(),
+            )
         self.model = _shared_copy(self.decode_model, self._memo).eval()
+        if self._expert_block is not None:
+            widen_experts(self.model, self._expert_stacks, self._config.pg_collection)
         self._shared = _storage_key(_shared_tensors(self.decode_model))
 
     def refit(self) -> None:
         """Follow a refit of the engine's model. The thread must have stopped.
 
         A refit that writes the weights in place reaches the copy, since the copy shares
-        them. A refit that rebinds the weights to new tensors, or reallocates derived state,
-        does not reach the copy. Then the copy and the executor, whose graphs address it, are
-        rebuilt.
+        them. With a smaller expert-parallel size, the experts of the GPU's block peers are
+        then gathered again. A refit that rebinds the weights to new tensors, or reallocates
+        derived state, does not reach the copy. Then the copy and the executor, whose graphs
+        address it, are rebuilt.
+
+        Expert stacks shared at a smaller expert-parallel size must be refit in place,
+        because the engine's CUDA graphs address them.
         """
         if self.model is None:
             return
+        if self._expert_block is not None:
+            if _storage_key(expert_stacks(self.decode_model)) != self._expert_views:
+                raise RuntimeError(
+                    "A refit rebound the expert weight stacks shared with co-resident prefill "
+                    "at a smaller expert-parallel size; refit them in place"
+                )
+            gather_experts(self._expert_stacks, self._expert_block)
         if _storage_key(_shared_tensors(self.decode_model)) == self._shared:
             return
         self.release()
@@ -472,6 +548,10 @@ class PrefillWorker:
             if group is not None:
                 dist.destroy_process_group(group)
         self._groups, self._memo, self._lockstep = [], {}, None
+        if self._expert_stacks:
+            # The engine's model, for example an RL trainer's, goes back to its own experts.
+            unshare_experts(self.decode_model)
+        self._expert_block, self._expert_stacks, self._expert_views = None, [], ()
         self.model = None
         release_partitions(self.levels)
         self.levels = []

@@ -2180,6 +2180,11 @@ def _add_inference_args(parser):
     group.add_argument('--inference-coresident-prefill-sms', type=int, nargs='+', default=None,
                        help='SM counts a co-resident prefill round may be confined to while '
                        'decode requests run. Default: derived from the GPU.')
+    group.add_argument('--inference-coresident-prefill-ep', type=int, default=None,
+                       help='Expert-parallel size of co-resident prefill, a divisor of '
+                       '--expert-model-parallel-size: each GPU prefills a superset of its '
+                       'decode experts, which decode uses as views (weights stored once). '
+                       'Default: the model\'s expert-parallel size.')
     group.add_argument('--inference-dynamic-batching-cuda-graph-mixed-prefill-count',
                        type=int, default=16,
                        help='Number of mixed prefill requests to capture in a cuda graph.')
