@@ -32,6 +32,7 @@ from megatron.core.models.hybrid.layers import utils as layer_utils
 from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
 from megatron.core.models.hybrid.shortcut_block import (
     ShortcutMoEBlock,
+    ShortcutRoutedQueue,
     group_layers_into_shortcut_blocks,
 )
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
@@ -474,9 +475,52 @@ class HybridStack(MegatronModule):
                 for layer in self.layers
             ]
         self._residual_stream_atomic_layer_pairs = self._shortcut_layer_pairs()
+        self._init_shortcut_lag()
         self._execution_layer_config_list = [
             self.layer_config_list[layer_index] for layer_index in self._execution_layer_indices
         ]
+
+    def _init_shortcut_lag(self) -> None:
+        """Set up how this stack passes on routed outputs with moe_shortcut_lag > 1.
+
+        Each forward keeps a ShortcutRoutedQueue. The model's last shortcut pair adds what is
+        still pending. With pipeline parallelism, a stage sends the pending outputs to the next
+        stage next to its hidden states, one hidden_size slot each, so the model computes the
+        same thing for any stage split.
+        """
+        self._shortcut_lag = (
+            self.config.moe_shortcut_lag if self.config.moe_shortcut_connection else 1
+        )
+        self._shortcut_lag_crosses_stages = (
+            self._shortcut_lag > 1 and self.config.pipeline_model_parallel_size > 1
+        )
+        shortcut_indices = [
+            index for index, layer in enumerate(self.layers) if isinstance(layer, ShortcutMoEBlock)
+        ]
+        self._draining_shortcut_index = None
+        if self._shortcut_lag > 1 and self.post_process:
+            if shortcut_indices:
+                self._draining_shortcut_index = shortcut_indices[-1]
+            elif not self.pre_process:
+                raise ValueError(
+                    "With moe_shortcut_lag > 1 the last pipeline stage must contain a shortcut "
+                    "MoE pair, which adds the routed outputs still pending."
+                )
+
+    def _split_shortcut_slots(self, hidden_states: Tensor) -> tuple[Tensor, list[Tensor]]:
+        """Split the routed outputs sent by the previous stage off its hidden states."""
+        num_slots = self._shortcut_lag - 1
+        width = self.config.hidden_size
+        stream_width = hidden_states.shape[-1] - num_slots * width
+        pieces = hidden_states.split([stream_width] + [width] * num_slots, dim=-1)
+        return pieces[0].contiguous(), list(pieces[1:])
+
+    def _append_shortcut_slots(
+        self, hidden_states: Tensor, routed_queue: ShortcutRoutedQueue
+    ) -> Tensor:
+        """Send the pending routed outputs to the next stage next to the hidden states."""
+        empty = hidden_states.new_zeros(*hidden_states.shape[:-1], self.config.hidden_size)
+        return torch.cat([hidden_states, *routed_queue.pending(empty)], dim=-1)
 
     def _assert_submodule_configured(
         self, submodules: HybridStackSubmodules, attr_name: str
@@ -686,6 +730,13 @@ class HybridStack(MegatronModule):
         if isinstance(hidden_states, WrappedTensor):
             hidden_states = hidden_states.unwrap()
 
+        routed_queue = None
+        if self._shortcut_lag > 1:
+            slots = None
+            if self._shortcut_lag_crosses_stages and not self.pre_process:
+                hidden_states, slots = self._split_shortcut_slots(hidden_states)
+            routed_queue = ShortcutRoutedQueue(self._shortcut_lag, slots)
+
         if self.config.enable_mhc_connections and self.pre_process and not self.is_mtp_layer:
             hidden_states = HyperConnectionModule.input_expand(
                 hidden_states, self.config.mhc_num_residual_streams
@@ -820,6 +871,8 @@ class HybridStack(MegatronModule):
                             packed_sequence_cp_metadata=layer_cp_metadata,
                             attn_recompute_context=residual_stream_recompute_context,
                             moe_recompute_context=moe_recompute_context,
+                            routed_queue=routed_queue,
+                            drain_routed_queue=layer_idx == self._draining_shortcut_index,
                         )
                         residual_stream_recompute_context = moe_recompute_context
                     else:
@@ -950,6 +1003,9 @@ class HybridStack(MegatronModule):
         # Final layer norm.
         if self.post_process and self.post_layer_norm:
             hidden_states = self.final_norm(hidden_states)
+
+        if self._shortcut_lag_crosses_stages and not self.post_process:
+            hidden_states = self._append_shortcut_slots(hidden_states, routed_queue)
 
         # Ensure that the tensor passed between pipeline parallel stages is
         # viewless. See related notes in TransformerBlock and TransformerLayer

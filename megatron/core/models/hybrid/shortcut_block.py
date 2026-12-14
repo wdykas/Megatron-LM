@@ -131,6 +131,88 @@ def group_layers_into_shortcut_blocks(
     return grouped_layers
 
 
+class ShortcutRoutedQueue:
+    """Routed-expert outputs of shortcut pairs that have not joined the residual stream yet.
+
+    With `moe_shortcut_lag` L > 1, HybridStack makes one queue per forward and hands it to
+    every shortcut pair. It always holds L - 1 slots, oldest first. A slot is None until a
+    pair fills it, or holds `(routed_output, ready_event)`; the event is set when the output
+    is made on another stream. Each pair pushes its routed output and takes back the one
+    that is due, so pair p's output joins at pair p + L - 1.
+    """
+
+    def __init__(self, lag: int, slots: Sequence[torch.Tensor | None] | None = None):
+        if slots is None:
+            slots = [None] * (lag - 1)
+        if len(slots) != lag - 1:
+            raise ValueError(f"A shortcut lag of {lag} needs {lag - 1} slots, got {len(slots)}.")
+        self._slots = [None if slot is None else (slot, None) for slot in slots]
+
+    def push(
+        self,
+        routed_output: torch.Tensor,
+        ready_event: torch.cuda.Event | None = None,
+        drain: bool = False,
+    ) -> list[tuple[torch.Tensor, torch.cuda.Event | None]]:
+        """Add a pair's routed output and return the outputs due now, oldest first.
+
+        `drain` returns everything still pending; the model's last shortcut pair uses it.
+        """
+        self._slots.append((routed_output, ready_event))
+        if drain:
+            due, self._slots = self._slots, []
+        else:
+            due = [self._slots.pop(0)]
+        return [slot for slot in due if slot is not None]
+
+    def pending(self, empty: torch.Tensor) -> list[torch.Tensor]:
+        """Return the pending outputs, oldest first, with `empty` in the slots not filled yet.
+
+        Pipeline stages send these to the next stage, so this waits for outputs made on
+        another stream.
+        """
+        current_stream = torch.cuda.current_stream()
+        pending = []
+        for slot in self._slots:
+            if slot is None:
+                pending.append(empty)
+                continue
+            routed_output, ready_event = slot
+            if ready_event is not None:
+                current_stream.wait_event(ready_event)
+                routed_output.record_stream(current_stream)
+            if routed_output.shape != empty.shape:
+                raise NotImplementedError(
+                    "moe_shortcut_lag > 1 with pipeline parallelism needs the routed outputs in "
+                    "the residual layout; packed sequences un-flattened for MoE are not supported."
+                )
+            pending.append(routed_output.to(empty.dtype))
+        return pending
+
+
+def _join_routed_outputs(
+    due: list[tuple[torch.Tensor, torch.cuda.Event | None]],
+    shared_expert_output: torch.Tensor | None,
+    like: torch.Tensor,
+) -> torch.Tensor:
+    """Sum the due routed outputs, oldest first, then add the shared-expert output.
+
+    Returns zeros shaped like `like` when nothing is due and there is no shared expert.
+    """
+    current_stream = torch.cuda.current_stream()
+    output = None
+    for routed_output, ready_event in due:
+        if ready_event is not None:
+            current_stream.wait_event(ready_event)
+            routed_output.record_stream(current_stream)
+        # Outputs that crossed a pipeline stage come in the stage's dtype.
+        routed_output = routed_output.to(like.dtype)
+        output = routed_output if output is None else output + routed_output
+    if shared_expert_output is not None:
+        output = shared_expert_output if output is None else output + shared_expert_output
+    return torch.zeros_like(like) if output is None else output
+
+
 class ShortcutMoEBlock(MegatronModule):
     """Own and execute one attention-layer/shortcut-MoE pair."""
 
@@ -341,9 +423,25 @@ class ShortcutMoEBlock(MegatronModule):
         moe_unflatten_mbs=None,
         mlp_state=(),
         recompute_context: ResidualStreamRecomputeContext | None = None,
+        routed_queue: ShortcutRoutedQueue | None = None,
+        routed_output: torch.Tensor | None = None,
+        routed_ready_event: torch.cuda.Event | None = None,
+        drain_routed_queue: bool = False,
     ):
-        """Join routed/shared output, apply shortcut post-norm, and finish residual/BDA."""
-        output = self.moe_layer.mlp.postprocess(combined_output, shared_expert_output)
+        """Join routed/shared output, apply shortcut post-norm, and finish residual/BDA.
+
+        With a `routed_queue` (moe_shortcut_lag > 1) this pair's routed output goes into the
+        queue and the outputs due at this pair join instead. `routed_output` is passed when it
+        was already post-processed, on another stream; otherwise it is made from
+        `combined_output` here.
+        """
+        if routed_queue is None:
+            output = self.moe_layer.mlp.postprocess(combined_output, shared_expert_output)
+        else:
+            if routed_output is None:
+                routed_output = self.moe_layer.mlp.postprocess(combined_output, None)
+            due = routed_queue.push(routed_output, routed_ready_event, drain=drain_routed_queue)
+            output = _join_routed_outputs(due, shared_expert_output, like=routed_output)
         post_norm_input = output
         post_norm_manager = self.off_interface(
             self.offload_shortcut_post_norm
@@ -483,6 +581,8 @@ class ShortcutMoEBlock(MegatronModule):
         quant_context_factory,
         attn_recompute_context,
         moe_recompute_context,
+        routed_queue,
+        drain_routed_queue,
     ):
         """Run the routed experts on a side stream while the mixer runs on the main stream.
 
@@ -571,6 +671,8 @@ class ShortcutMoEBlock(MegatronModule):
                 packed_seq_params=packed_seq_params,
                 moe_unflatten_mbs=moe_unflatten_mbs,
                 recompute_context=None,
+                routed_queue=routed_queue,
+                drain_routed_queue=drain_routed_queue,
             )
 
     def forward(
@@ -586,13 +688,18 @@ class ShortcutMoEBlock(MegatronModule):
         packed_sequence_cp_metadata=None,
         attn_recompute_context: ResidualStreamRecomputeContext | None = None,
         moe_recompute_context: ResidualStreamRecomputeContext | None = None,
+        routed_queue: ShortcutRoutedQueue | None = None,
+        drain_routed_queue: bool = False,
     ):
         """Run the eager schedule with each physical layer's quantization context.
 
         In inference the paired layer runs its ordinary forward instead of the two-stage split,
         which never updates KV-cache or recurrent state, and communication stays on the current
-        stream.
+        stream. With moe_shortcut_lag > 1, HybridStack passes the forward's `routed_queue`, and
+        `drain_routed_queue` for the model's last shortcut pair.
         """
+        if (routed_queue is None) != (self.config.moe_shortcut_lag == 1):
+            raise ValueError("A shortcut pair needs a routed queue exactly when its lag is > 1.")
 
         select_token_dispatcher = getattr(self.moe_layer.mlp, "select_token_dispatcher", None)
         if select_token_dispatcher is not None:
@@ -619,6 +726,8 @@ class ShortcutMoEBlock(MegatronModule):
                 quant_context_factory=quant_context_factory,
                 attn_recompute_context=attn_recompute_context,
                 moe_recompute_context=moe_recompute_context,
+                routed_queue=routed_queue,
+                drain_routed_queue=drain_routed_queue,
             )
         overlap = self.overlap_mode and not inference
 
@@ -728,6 +837,8 @@ class ShortcutMoEBlock(MegatronModule):
                 moe_unflatten_mbs=moe_unflatten_mbs,
                 mlp_state=mlp_state,
                 recompute_context=moe_recompute_context,
+                routed_queue=routed_queue,
+                drain_routed_queue=drain_routed_queue,
             )
         if (
             moe_recompute_context is not None

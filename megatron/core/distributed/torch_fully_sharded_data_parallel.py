@@ -23,6 +23,7 @@ from ..transformer.transformer_config import TransformerConfig
 from ..transformer.transformer_layer import TransformerLayer
 from .data_parallel_base import _BaseDataParallel
 from .distributed_data_parallel_config import DistributedDataParallelConfig
+from .fsdp.mcore_fsdp_adapter import reject_shortcut_lag
 
 
 class TorchFullyShardedDataParallel(_BaseDataParallel):
@@ -70,6 +71,7 @@ class TorchFullyShardedDataParallel(_BaseDataParallel):
         assert (
             HAVE_FSDP
         ), 'TorchFullyShardedDataParallel requires PyTorch >= 2.4.0 with FSDP 2 support.'
+        reject_shortcut_lag(config)
 
         ddp_config.finalize()
         super().__init__(config=config, module=module)

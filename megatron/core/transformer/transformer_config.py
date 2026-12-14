@@ -959,6 +959,16 @@ class TransformerConfig(ModelParallelConfig):
     """Apply the configured normalization to the combined routed and shared expert output.
     Requires moe_shortcut_connection = True."""
 
+    moe_shortcut_lag: int = 1
+    """How many shortcut pairs later a pair's routed-expert output joins the residual stream.
+
+    With lag L, the routed output of shortcut pair p is added at pair p + L - 1, together with
+    that pair's shared-expert output. 1 is plain ScMoE: each pair adds its own routed output.
+    A larger lag gives the expert-parallel dispatch and combine L - 1 more layers to finish,
+    so a slow rank delays the others less. The last shortcut pair of the model adds every
+    routed output still pending. Changing the lag changes the model, so it follows the
+    checkpoint. Requires moe_shortcut_connection = True."""
+
     moe_shortcut_disable_mtp: bool = False
     """Disable shortcut MoE connections in hybrid MTP stacks while keeping them in the decoder.
     Each MTP depth runs its compute and MoE layers sequentially, using the ordinary MoE
@@ -3079,6 +3089,23 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError(
                     "moe_shortcut_connection is mutually exclusive with "
                     "moe_shared_expert_overlap. ScMoE computes shared experts inline."
+                )
+
+        if self.moe_shortcut_lag < 1:
+            raise ValueError(f"moe_shortcut_lag must be at least 1, got {self.moe_shortcut_lag}.")
+        if self.moe_shortcut_lag > 1:
+            if not self.moe_shortcut_connection:
+                raise ValueError("moe_shortcut_lag > 1 requires moe_shortcut_connection = True.")
+            if self.mtp_num_layers and not self.moe_shortcut_disable_mtp:
+                raise ValueError(
+                    "moe_shortcut_lag > 1 does not support shortcut pairs in MTP layers; "
+                    "set moe_shortcut_disable_mtp = True."
+                )
+            if self.recompute_granularity == "selective" and "residual_stream" in (
+                self.recompute_modules or []
+            ):
+                raise ValueError(
+                    "moe_shortcut_lag > 1 does not support residual-stream recomputation."
                 )
 
         if self.moe_shortcut_post_norm and not self.moe_shortcut_connection:

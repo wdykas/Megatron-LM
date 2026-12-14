@@ -179,7 +179,11 @@ class AbstractModelInferenceWrapper(abc.ABC):
             # sequence parallelism. Static batching does not support sequence parallelism
             # except for the MoE layers which is handled separately.
             seq_len = seq_len // self.tp_size
-        recv_size = (seq_len, batch_size, self.config.hidden_size)
+        hidden_size = self.config.hidden_size
+        if getattr(self.config, "moe_shortcut_lag", 1) > 1:
+            # Pending shortcut MoE routed outputs travel next to the hidden states.
+            hidden_size += (self.config.moe_shortcut_lag - 1) * self.config.hidden_size
+        recv_size = (seq_len, batch_size, hidden_size)
         return torch.empty(
             recv_size, dtype=self.pipeline_communication_dtype, device=torch.cuda.current_device()
         )

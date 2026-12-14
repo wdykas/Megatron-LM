@@ -28,6 +28,17 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 __all__ = ["FullyShardedDataParallel", "FullyShardedDataParallelV1", "FullyShardedDataParallelV2"]
 
 
+def reject_shortcut_lag(config: TransformerConfig) -> None:
+    """Raise for moe_shortcut_lag > 1, which FSDP does not support.
+
+    FSDP gathers a shortcut pair's parameters around that pair. With a lag, the gradient of
+    a pair's routed output arrives during a later pair's backward, when the earlier pair's
+    parameters are sharded again.
+    """
+    if getattr(config, "moe_shortcut_lag", 1) > 1:
+        raise ValueError("FSDP does not support moe_shortcut_lag > 1.")
+
+
 def FullyShardedDataParallel(
     config: TransformerConfig,
     ddp_config: DistributedDataParallelConfig,
@@ -42,6 +53,7 @@ def FullyShardedDataParallel(
     This is a factory function, not a wrapper type. Use the explicit V1 or V2
     implementation classes for type checks.
     """
+    reject_shortcut_lag(config)
     fsdp_class = (
         FullyShardedDataParallelV2
         if ddp_config.megatron_fsdp_version == 2

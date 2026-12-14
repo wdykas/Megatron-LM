@@ -2164,10 +2164,15 @@ def _get_pipeline_hidden_size(config) -> int:
     GPTModel rejects mHC with PP and MTP, where the decoder can contract earlier.
     All communicating stages therefore carry every residual stream, including
     the last physical rank sending to the next virtual chunk on the first rank.
+    A shortcut MoE lag above 1 adds its pending routed outputs.
     """
     hidden_size = config.hidden_size
     if config.pipeline_model_parallel_size > 1 and getattr(config, "enable_mhc_connections", False):
         hidden_size *= config.mhc_num_residual_streams
+    if config.pipeline_model_parallel_size > 1 and getattr(config, "moe_shortcut_lag", 1) > 1:
+        # Routed outputs of shortcut pairs that have not joined the residual stream yet travel
+        # to the next stage next to it, one hidden_size slot each (see HybridStack).
+        hidden_size += (config.moe_shortcut_lag - 1) * config.hidden_size
     return hidden_size
 
 

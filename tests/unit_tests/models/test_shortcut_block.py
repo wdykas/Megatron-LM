@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -9,8 +9,10 @@ import transformer_engine as te
 
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols as LayerSymbols
+from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.models.hybrid.shortcut_block import (
     ShortcutMoEBlock,
+    ShortcutRoutedQueue,
     group_layers_into_shortcut_blocks,
 )
 from megatron.core.transformer.module import TwoStageAttentionLayer
@@ -279,8 +281,11 @@ def test_shortcut_preserves_residual_layout_metadata(monkeypatch, residual_repla
         moe_unflatten_mbs=None,
         mlp_state=(),
         recompute_context=None,
+        routed_queue=None,
+        drain_routed_queue=False,
     ):
         assert recompute_context is moe_context
+        assert routed_queue is None
         observed["postprocess_packed"] = packed_seq_params
         return residual
 
@@ -747,3 +752,242 @@ def test_shortcut_norm_recompute_and_offload(monkeypatch):
     assert calls["offload_entered"] and calls["offload_exited"]
     assert calls["forced_released_tensors"][0] is calls["offload_input"]
     assert hidden_states.grad is not None
+
+
+def _lag_chain(lag: int, num_pairs: int, monkeypatch):
+    """Build `num_pairs` shortcut pairs whose pieces are simple scalings, for lag tests."""
+    config = TransformerConfig(
+        num_layers=2 * num_pairs,
+        hidden_size=4,
+        num_attention_heads=1,
+        num_moe_experts=1,
+        moe_shortcut_connection=True,
+        moe_shortcut_lag=lag,
+    )
+
+    class FakeCompute(torch.nn.Module):
+        def __init__(self, scale):
+            super().__init__()
+            self.config = config
+            self.layer_number = 1
+            self.scale = torch.nn.Parameter(torch.tensor(scale))
+
+        def forward_pre_attn_and_core_attn(self, hidden_states, **kwargs):
+            return (hidden_states * self.scale,)
+
+        def forward_post_core_attn(self, hidden_states, **kwargs):
+            return hidden_states
+
+    class FakeMLP(torch.nn.Module):
+        def __init__(self, scale):
+            super().__init__()
+            self.tp_group = None
+            self.scale = torch.nn.Parameter(torch.tensor(scale))
+
+        def dispatch(self, route_input, route_probs):
+            return route_input, route_probs
+
+        def routed_experts_compute(self, dispatched_input, dispatched_probs):
+            return dispatched_input * self.scale + dispatched_probs, None
+
+        def combine(self, routed_output):
+            return routed_output
+
+        def postprocess(self, combined_output, shared_expert_output):
+            if shared_expert_output is None:
+                return combined_output
+            return combined_output + shared_expert_output
+
+    class FakeMoE(torch.nn.Module):
+        def __init__(self, scale):
+            super().__init__()
+            self.config = config
+            self.layer_number = 2
+            self.mlp = FakeMLP(scale)
+            self.shared_scale = torch.nn.Parameter(torch.tensor(scale + 0.5))
+
+        @staticmethod
+        def _maybe_reflatten_from_moe(output, packed_seq_params, mbs):
+            return output
+
+        def _apply_mlp_bda_step(self, output_with_bias, residual, mlp_state=()):
+            return output_with_bias[0] + residual
+
+    blocks = []
+    for index in range(num_pairs):
+        block = ShortcutMoEBlock(
+            FakeCompute(1.0 + 0.1 * index), FakeMoE(0.5 + 0.2 * index), overlap_a2a=False
+        )
+        moe = block.moe_layer
+        monkeypatch.setattr(
+            block,
+            "_moe_router_preprocess",
+            lambda shortcut_hidden, moe=moe, **kwargs: (shortcut_hidden, shortcut_hidden.sin()),
+        )
+        monkeypatch.setattr(
+            block,
+            "_moe_shared_experts",
+            lambda hidden_states, moe=moe, **kwargs: (
+                hidden_states * moe.shared_scale,
+                None,
+                hidden_states,
+                (),
+            ),
+        )
+        blocks.append(block)
+    return blocks
+
+
+def _run_pairs(blocks, hidden_states, routed_queue, drain_last=True):
+    for index, block in enumerate(blocks):
+        hidden_states = block(
+            hidden_states=hidden_states,
+            attention_mask=None,
+            inference_context=None,
+            rotary_pos_emb=None,
+            sequence_len_offset=None,
+            packed_seq_params=None,
+            padding_mask=None,
+            quant_context_factory=lambda config, layer_number: nullcontext(),
+            routed_queue=routed_queue,
+            drain_routed_queue=drain_last and index == len(blocks) - 1,
+        )
+    return hidden_states
+
+
+def _named_grads(blocks):
+    return {
+        f"{index}.{name}": parameter.grad.clone()
+        for index, block in enumerate(blocks)
+        for name, parameter in block.named_parameters()
+        if parameter.grad is not None
+    }
+
+
+def _lag_reference(blocks, hidden_states, lag):
+    """Apply the definition: pair p's routed output joins at pair p + lag - 1."""
+    pending = []
+    for index, block in enumerate(blocks):
+        routed = hidden_states * block.moe_layer.mlp.scale + hidden_states.sin()
+        mixed = hidden_states * block.compute_layer.scale
+        shared = mixed * block.moe_layer.shared_scale
+        pending.append(routed)
+        if index == len(blocks) - 1:
+            due, pending = pending, []
+        elif index >= lag - 1:
+            due = [pending.pop(0)]
+        else:
+            due = []
+        output = None
+        for routed_output in due:
+            output = routed_output if output is None else output + routed_output
+        output = shared if output is None else output + shared
+        hidden_states = output + mixed
+    return hidden_states
+
+
+@pytest.mark.parametrize("lag", [2, 3])
+def test_shortcut_lag_matches_definition(monkeypatch, lag):
+    """Pair p's routed output joins at pair p + lag - 1; the last pair adds what is left."""
+    blocks = _lag_chain(lag, num_pairs=5, monkeypatch=monkeypatch)
+    inputs = torch.linspace(-1.0, 1.0, 8).view(2, 1, 4)
+
+    hidden_states = inputs.clone().requires_grad_()
+    output = _run_pairs(blocks, hidden_states, ShortcutRoutedQueue(lag))
+    output.square().sum().backward()
+    grads = _named_grads(blocks)
+    input_grad = hidden_states.grad.clone()
+    for block in blocks:
+        block.zero_grad(set_to_none=True)
+
+    reference_input = inputs.clone().requires_grad_()
+    reference = _lag_reference(blocks, reference_input, lag)
+    reference.square().sum().backward()
+    reference_grads = _named_grads(blocks)
+
+    assert torch.equal(output, reference)
+    # Autograd may add up the paths into a gradient in another order, so not bitwise.
+    torch.testing.assert_close(input_grad, reference_input.grad)
+    assert grads.keys() == reference_grads.keys() and grads
+    for name in grads:
+        torch.testing.assert_close(grads[name], reference_grads[name], msg=name)
+
+
+@pytest.mark.parametrize("split", [1, 2, 4])
+def test_shortcut_lag_carries_pending_outputs_across_stages(monkeypatch, split):
+    """Splitting the pairs over two pipeline stages computes the same thing."""
+    lag = 3
+    blocks = _lag_chain(lag, num_pairs=5, monkeypatch=monkeypatch)
+    inputs = torch.linspace(-1.0, 1.0, 8).view(2, 1, 4)
+    stage = SimpleNamespace(config=blocks[0].config, _shortcut_lag=lag)
+
+    whole_input = inputs.clone().requires_grad_()
+    whole = _run_pairs(blocks, whole_input, ShortcutRoutedQueue(lag))
+    whole.square().sum().backward()
+    whole_grad = whole_input.grad.clone()
+
+    split_input = inputs.clone().requires_grad_()
+    first_queue = ShortcutRoutedQueue(lag)
+    sent = HybridStack._append_shortcut_slots(
+        stage, _run_pairs(blocks[:split], split_input, first_queue, drain_last=False), first_queue
+    )
+    assert sent.shape[-1] == lag * blocks[0].config.hidden_size
+    received, slots = HybridStack._split_shortcut_slots(stage, sent)
+    output = _run_pairs(blocks[split:], received, ShortcutRoutedQueue(lag, slots))
+    output.square().sum().backward()
+
+    assert torch.equal(output, whole)
+    torch.testing.assert_close(split_input.grad, whole_grad)
+
+
+def test_shortcut_routed_queue_drains_and_keeps_slot_count():
+    queue = ShortcutRoutedQueue(3)
+    outputs = [torch.full((1,), float(value)) for value in range(4)]
+    assert queue.push(outputs[0]) == []
+    assert queue.push(outputs[1]) == []
+    assert [o for o, _ in queue.push(outputs[2])] == [outputs[0]]
+    assert [o for o, _ in queue.push(outputs[3], drain=True)] == outputs[1:]
+    with pytest.raises(ValueError, match="needs 2 slots"):
+        ShortcutRoutedQueue(3, [None])
+
+
+def test_shortcut_lag_config_validation():
+    common = dict(num_layers=2, hidden_size=4, num_attention_heads=1, num_moe_experts=1)
+    with pytest.raises(ValueError, match="at least 1"):
+        TransformerConfig(**common, moe_shortcut_connection=True, moe_shortcut_lag=0)
+    with pytest.raises(ValueError, match="requires moe_shortcut_connection"):
+        TransformerConfig(**common, moe_shortcut_lag=2)
+    with pytest.raises(ValueError, match="MTP"):
+        TransformerConfig(
+            **common, moe_shortcut_connection=True, moe_shortcut_lag=2, mtp_num_layers=1
+        )
+    with pytest.raises(ValueError, match="residual-stream"):
+        TransformerConfig(
+            **common,
+            moe_shortcut_connection=True,
+            moe_shortcut_lag=2,
+            recompute_granularity="selective",
+            recompute_modules=["residual_stream"],
+        )
+
+
+def test_shortcut_pair_requires_queue_exactly_when_lagged(monkeypatch):
+    block = _lag_chain(2, num_pairs=1, monkeypatch=monkeypatch)[0]
+    with pytest.raises(ValueError, match="routed queue"):
+        _run_pairs([block], torch.ones(2, 1, 4), routed_queue=None)
+
+
+
+def test_fsdp_rejects_shortcut_lag():
+    from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
+
+    config = TransformerConfig(
+        num_layers=2,
+        hidden_size=4,
+        num_attention_heads=1,
+        num_moe_experts=1,
+        moe_shortcut_connection=True,
+        moe_shortcut_lag=2,
+    )
+    with pytest.raises(ValueError, match="FSDP does not support moe_shortcut_lag"):
+        FullyShardedDataParallel(config, ddp_config=None, module=torch.nn.Linear(1, 1))

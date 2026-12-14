@@ -1399,6 +1399,73 @@ class TestHybridBlock:
         assert hidden_states.grad is not None
         assert torch.isfinite(hidden_states.grad).all()
 
+    def _lagged_shortcut_stack(self, layer_pattern, *, pipeline_split=None, **stage_kwargs):
+        config = TransformerConfig(
+            hidden_size=256,
+            num_layers=_num_physical_layers(layer_pattern),
+            num_attention_heads=4,
+            use_cpu_initialization=True,
+            num_moe_experts=1,
+            moe_router_topk=1,
+            moe_router_pre_softmax=True,
+            moe_token_dispatcher_type="allgather",
+            moe_shortcut_connection=True,
+            moe_shortcut_lag=3,
+            moe_shared_expert_intermediate_size=256,
+            add_bias_linear=False,
+            hidden_dropout=0.0,
+            attention_dropout=0.0,
+            **_BF16,
+        )
+        if pipeline_split is not None:
+            # Only the stack reads this, to send pending routed outputs between its stages.
+            config.pipeline_model_parallel_size = 2
+        return HybridStack(
+            config,
+            hybrid_stack_spec.submodules,
+            **_stack_layer_kwargs(layer_pattern, config),
+            pg_collection=self.get_pg_collection(),
+            **stage_kwargs,
+        ).cuda()
+
+    def test_shortcut_lag_pipeline_split_matches_whole_stack(self):
+        """Pending routed outputs cross a stage boundary, so a split stack computes the same."""
+        pattern = (Symbols.ATTENTION + Symbols.MOE) * 3
+        whole = self._lagged_shortcut_stack(pattern)
+        first = self._lagged_shortcut_stack(
+            pattern[:4], pipeline_split=4, post_process=False, pp_layer_offset=0
+        )
+        second = self._lagged_shortcut_stack(
+            pattern[4:], pipeline_split=4, pre_process=False, pp_layer_offset=4
+        )
+        for stage, layers in ((first, whole.layers[:2]), (second, whole.layers[2:])):
+            for stage_layer, layer in zip(stage.layers, layers, strict=True):
+                stage_layer.load_state_dict(layer.state_dict())
+        second.final_norm.load_state_dict(whole.final_norm.state_dict())
+
+        inputs = torch.randn(16, 2, 256, device="cuda", dtype=torch.bfloat16)
+        mask = torch.triu(torch.ones(1, 1, 16, 16, dtype=torch.bool, device="cuda"), diagonal=1)
+        whole_input = inputs.clone().requires_grad_()
+        whole_output = whole(whole_input, attention_mask=mask)
+        whole_output.float().square().mean().backward()
+
+        split_input = inputs.clone().requires_grad_()
+        sent = first(split_input, attention_mask=mask)
+        # The first stage sends its hidden states and lag - 1 routed-output slots.
+        assert sent.shape[-1] == 3 * 256
+        second.set_input_tensor(sent)
+        split_output = second(None, attention_mask=mask)
+        split_output.float().square().mean().backward()
+
+        assert torch.equal(split_output, whole_output)
+        torch.testing.assert_close(split_input.grad, whole_input.grad)
+
+    def test_shortcut_lag_last_stage_needs_a_pair(self):
+        with pytest.raises(ValueError, match="last pipeline stage must contain"):
+            self._lagged_shortcut_stack(
+                Symbols.MLP * 2, pipeline_split=2, pre_process=False, pp_layer_offset=6
+            )
+
     @pytest.mark.parametrize("compute_symbol", [Symbols.MAMBA, Symbols.ATTENTION])
     def test_wide_shortcut_replay_matches_eager_forward_backward(self, compute_symbol, monkeypatch):
         """A shortcut pair is one atomic physical unit for residual-stream replay."""
