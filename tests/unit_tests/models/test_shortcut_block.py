@@ -9,6 +9,7 @@ import transformer_engine as te
 
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols as LayerSymbols
+from megatron.core.models.hybrid import shortcut_block
 from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.models.hybrid.shortcut_block import (
     ShortcutMoEBlock,
@@ -991,3 +992,87 @@ def test_fsdp_rejects_shortcut_lag():
     )
     with pytest.raises(ValueError, match="FSDP does not support moe_shortcut_lag"):
         FullyShardedDataParallel(config, ddp_config=None, module=torch.nn.Linear(1, 1))
+
+
+def _overlap_chain(lag, num_pairs, monkeypatch):
+    """Shortcut pairs that run the inference overlap schedule on real CUDA streams.
+
+    The shortcut stream is made slow (it sleeps before each dispatch), and every mixer fills
+    freshly allocated memory with NaN. A tensor the shortcut stream reads but the main stream
+    already freed would then be overwritten before it is read.
+    """
+    blocks = _lag_chain(lag, num_pairs, monkeypatch)
+
+    class FakeDispatcher:
+        routing_map = None
+
+    class FakeCompute(torch.nn.Module):
+        def __init__(self, scale):
+            super().__init__()
+            self.config = blocks[0].config
+            self.layer_number = 1
+            self.scale = torch.nn.Parameter(torch.tensor(scale, device="cuda"))
+
+        def forward(self, hidden_states, **kwargs):
+            for _ in range(4):
+                torch.empty_like(hidden_states).fill_(float("nan"))
+            return hidden_states * self.scale
+
+    monkeypatch.setattr(shortcut_block, "NVLSAllGatherVDispatcher", FakeDispatcher)
+    monkeypatch.setattr(shortcut_block, "MambaLayer", FakeCompute)
+    for block in blocks:
+        dispatcher = FakeDispatcher()
+        mlp = block.moe_layer.mlp
+        mlp.token_dispatcher = dispatcher
+        block.compute_layer = FakeCompute(block.compute_layer.scale.item())
+
+        def preprocess(shortcut_hidden, dispatcher=dispatcher, **kwargs):
+            # Like the NVLS dispatcher, keep a main-stream tensor that dispatch reads.
+            dispatcher.routing_map = torch.ones_like(shortcut_hidden)
+            return shortcut_hidden, shortcut_hidden.sin()
+
+        def dispatch(route_input, route_probs, dispatcher=dispatcher):
+            torch.cuda._sleep(20_000_000)
+            routing_map, dispatcher.routing_map = dispatcher.routing_map, None
+            return route_input * routing_map, route_probs
+
+        monkeypatch.setattr(block, "_moe_router_preprocess", preprocess)
+        monkeypatch.setattr(mlp, "dispatch", dispatch)
+        block.cuda()
+        block.setup_inference_overlap()
+    return blocks
+
+
+@pytest.mark.parametrize("graphed", [False, True], ids=["eager", "graph-step"])
+@pytest.mark.parametrize("lag", [1, 3])
+def test_inference_overlap_matches_definition_under_allocator_pressure(
+    monkeypatch, lag, graphed
+):
+    """The overlap schedule gives the lag's result while the main stream reuses memory."""
+    blocks = _overlap_chain(lag, num_pairs=5, monkeypatch=monkeypatch)
+    context = SimpleNamespace(
+        is_dynamic_batching=lambda: True,
+        num_speculative_tokens=0,
+        using_cuda_graph_this_step=lambda: graphed,
+        config=SimpleNamespace(inference_shortcut_moe_overlap=True),
+    )
+    inputs = torch.linspace(-1.0, 1.0, 1 << 16, device="cuda").view(-1, 1, 4)
+    hidden_states = inputs
+    routed_queue = ShortcutRoutedQueue(lag) if lag > 1 else None
+    with torch.no_grad(), InferenceMode.active():
+        for index, block in enumerate(blocks):
+            hidden_states = block(
+                hidden_states=hidden_states,
+                attention_mask=None,
+                inference_context=context,
+                rotary_pos_emb=None,
+                sequence_len_offset=None,
+                packed_seq_params=None,
+                padding_mask=None,
+                quant_context_factory=lambda config, layer_number: nullcontext(),
+                routed_queue=routed_queue,
+                drain_routed_queue=index == len(blocks) - 1,
+            )
+        reference = _lag_reference(blocks, inputs, lag)
+    torch.cuda.synchronize()
+    assert torch.equal(hidden_states, reference)

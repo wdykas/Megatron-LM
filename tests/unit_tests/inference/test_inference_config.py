@@ -692,7 +692,8 @@ def test_shortcut_overlap_model_validation():
 
 
 def test_shortcut_overlap_parallelism_validation():
-    """TP>1 is accepted with sequence parallelism; CP>1 and TP-stream hazards are not."""
+    """TP>1 is accepted with sequence parallelism and decoupled barriers; CP>1 and
+    TP-stream hazards are not."""
     model_config = TransformerConfig(
         num_layers=2,
         hidden_size=128,
@@ -711,7 +712,13 @@ def test_shortcut_overlap_parallelism_validation():
         tensor_model_parallel_size=2,
         sequence_parallel=True,
     )
-    config = InferenceConfig(inference_shortcut_moe_overlap=True, verbose=False)
+    with pytest.raises(ValueError, match="symm_mem_decoupled_barriers"):
+        InferenceConfig(
+            inference_shortcut_moe_overlap=True, verbose=False
+        ).validate_shortcut_moe_model(model_config)
+    config = InferenceConfig(
+        inference_shortcut_moe_overlap=True, symm_mem_decoupled_barriers=True, verbose=False
+    )
     config.validate_shortcut_moe_model(model_config)
     config.validate_shortcut_moe_model(
         dataclasses.replace(model_config, expert_tensor_parallel_size=2)
@@ -790,13 +797,19 @@ def test_shortcut_overlap_cli_and_runtime_config():
             inference_shortcut_moe_overlap=args.inference_shortcut_moe_overlap,
             inference_dynamic_batching=True,
         )
-        model = SimpleNamespace(
-            config=SimpleNamespace(inference_cuda_graph_scope=InferenceCudaGraphScope.none),
-            position_embedding_type="none",
-            max_sequence_length=256,
-            pg_collection=None,
-            modules=lambda: [],
-            decoder=SimpleNamespace(layer_type_list=None),
-        )
-        runtime = setup.to_inference_config(model, verbose=False)
-        assert runtime.inference_shortcut_moe_overlap is expected
+        for tp_size in (1, 2):
+            model = SimpleNamespace(
+                config=SimpleNamespace(
+                    inference_cuda_graph_scope=InferenceCudaGraphScope.none,
+                    tensor_model_parallel_size=tp_size,
+                ),
+                position_embedding_type="none",
+                max_sequence_length=256,
+                pg_collection=None,
+                modules=lambda: [],
+                decoder=SimpleNamespace(layer_type_list=None),
+            )
+            runtime = setup.to_inference_config(model, verbose=False)
+            assert runtime.inference_shortcut_moe_overlap is expected
+            # The overlap at TP>1 runs collectives on two streams and needs decoupled barriers.
+            assert runtime.symm_mem_decoupled_barriers is (expected and tp_size > 1)

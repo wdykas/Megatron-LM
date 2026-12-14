@@ -1941,8 +1941,10 @@ def _add_inference_args(parser):
         action=argparse.BooleanOptionalAction,
         default=False,
         help='Overlap Shortcut MoE inference with its unsplit GDP or attention '
-        'predecessor. Requires dynamic inference_optimized language layers, '
-        'BF16 model parameters, TP=CP=1, and Triton NVLS.',
+        'predecessor: expert-parallel dispatch, experts and combine run on a side stream. '
+        'Requires dynamic inference_optimized language layers, BF16 model parameters, '
+        'CP=1 and Triton NVLS. At TP>1 it uses symmetric-memory collectives with '
+        'decoupled barriers and needs CUDA_DEVICE_MAX_CONNECTIONS > 1.',
     )
 
     group.add_argument('--inference-batch-times-seqlen-threshold',

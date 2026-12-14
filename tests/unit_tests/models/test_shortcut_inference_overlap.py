@@ -86,6 +86,7 @@ def test_overlap_setup_requires_collective_free_moe_modules_at_tp(
 
     monkeypatch.setattr(torch.cuda, "Event", lambda: object())
     monkeypatch.setattr(shortcut_module, "get_pg_size", lambda group: tp_size)
+    monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "8")
     if inference_modules:
         monkeypatch.setattr(shortcut_module, "InferenceGroupedMLP", Experts)
     config = _shortcut_config()
@@ -97,6 +98,17 @@ def test_overlap_setup_requires_collective_free_moe_modules_at_tp(
     else:
         block.setup_inference_overlap()
     assert block.route_ready_event is not None
+
+
+def test_overlap_setup_at_tp_requires_several_hardware_queues(monkeypatch):
+    """With one hardware queue a waiting barrier on one stream would hold back the other."""
+    monkeypatch.setattr(torch.cuda, "Event", lambda: object())
+    monkeypatch.setattr(shortcut_module, "get_pg_size", lambda group: 2)
+    monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "1")
+    config = _shortcut_config()
+    block = ShortcutMoEBlock(_FakeCompute(config), _FakeMoE(config), overlap_a2a=False)
+    with pytest.raises(RuntimeError, match="CUDA_DEVICE_MAX_CONNECTIONS"):
+        block.setup_inference_overlap()
 
 
 @pytest.mark.internal
@@ -227,9 +239,9 @@ def test_overlap_graph_replay_preserves_inputs_and_updates_live_cache_once(
 
 @pytest.mark.internal
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-def test_overlap_keeps_every_collective_on_the_calling_stream(monkeypatch):
-    """Dispatch and combine spin-wait on EP peers, so they must share one stream with every other
-    collective; only the routed experts' local compute may run on the shortcut stream."""
+def test_overlap_runs_expert_parallel_work_on_the_shortcut_stream(monkeypatch):
+    """Dispatch, the experts and combine run in order on the shortcut stream; routing, the
+    mixer and the shared expert stay on the calling stream."""
     config = _shortcut_config()
     config.transformer_impl = "inference_optimized"
     config.mlp_chunks_for_prefill = 1
@@ -241,7 +253,7 @@ def test_overlap_keeps_every_collective_on_the_calling_stream(monkeypatch):
     )
 
     class Dispatcher:
-        pass
+        routing_map = None
 
     class Compute(_FakeCompute):
         def forward(self, hidden_states, **kwargs):
@@ -261,13 +273,11 @@ def test_overlap_keeps_every_collective_on_the_calling_stream(monkeypatch):
         streams[name] = torch.cuda.current_stream()
         return value
 
-    monkeypatch.setattr(
-        block,
-        "_moe_router_preprocess",
-        lambda shortcut_hidden, **kwargs: record(
-            "router", (shortcut_hidden, torch.ones_like(shortcut_hidden))
-        ),
-    )
+    def preprocess(shortcut_hidden, **kwargs):
+        block.moe_layer.mlp.token_dispatcher.routing_map = torch.ones_like(shortcut_hidden)
+        return record("router", (shortcut_hidden, torch.ones_like(shortcut_hidden)))
+
+    monkeypatch.setattr(block, "_moe_router_preprocess", preprocess)
     monkeypatch.setattr(
         block.moe_layer.mlp, "dispatch", lambda h, p: record("dispatch", (h, p)), raising=False
     )
@@ -301,6 +311,7 @@ def test_overlap_keeps_every_collective_on_the_calling_stream(monkeypatch):
             quant_context_factory=lambda *args: nullcontext(),
         )
     torch.cuda.synchronize()
-    for name in ("router", "dispatch", "mixer", "shared", "combine"):
+    for name in ("router", "mixer", "shared"):
         assert streams[name] == main, name
-    assert streams["experts"] == side
+    for name in ("dispatch", "experts", "combine"):
+        assert streams[name] == side, name

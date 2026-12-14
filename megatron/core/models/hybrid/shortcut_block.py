@@ -17,6 +17,7 @@ device-memory pressure from enabling Shortcut-MoE.
 
 from __future__ import annotations
 
+import os
 from typing import Sequence
 
 import torch
@@ -321,24 +322,33 @@ class ShortcutMoEBlock(MegatronModule):
             else IdentityOp()
         )
         self.route_ready_event = torch.cuda.Event() if self.overlap_mode else None
+        self.routed_ready_event = None
 
     def setup_inference_overlap(self) -> None:
         """Create synchronization state and check stream ownership before graph capture.
 
-        The shortcut stream must not issue any collective (see `_forward_inference_overlap`).
-        It runs only the routed experts. At TP>1 require the inference grouped experts, which
-        communicate only through the NVLS dispatcher on the main stream, rather than trusting
-        a custom spec.
+        The expert-parallel collectives run on the shortcut stream (see
+        `_forward_inference_overlap`). At TP>1 the main stream runs TP collectives at the same
+        time, so each stream needs its own hardware queue: with one queue, a barrier waiting
+        at the head of it holds back the other stream's work, and two GPUs can wait on each
+        other forever. At TP>1 also require the inference grouped experts, which issue no
+        TP-group collectives, rather than trusting a custom spec.
         """
+        # Reused across engines: CUDA graphs captured earlier record and wait on these events.
         if self.route_ready_event is None:
             self.route_ready_event = torch.cuda.Event()
-        if get_pg_size(self.tp_group) > 1 and not isinstance(
-            getattr(self.moe_layer.mlp, "experts", None), InferenceGroupedMLP
-        ):
-            raise RuntimeError(
-                "Shortcut MoE inference overlap at TP>1 requires InferenceGroupedMLP experts, "
-                "which issue no TP-group collectives"
-            )
+        if self.routed_ready_event is None:
+            self.routed_ready_event = torch.cuda.Event()
+        if get_pg_size(self.tp_group) > 1:
+            if os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS") == "1":
+                raise RuntimeError(
+                    "Shortcut MoE inference overlap at TP>1 needs CUDA_DEVICE_MAX_CONNECTIONS > 1"
+                )
+            if not isinstance(getattr(self.moe_layer.mlp, "experts", None), InferenceGroupedMLP):
+                raise RuntimeError(
+                    "Shortcut MoE inference overlap at TP>1 requires InferenceGroupedMLP "
+                    "experts, which issue no TP-group collectives"
+                )
 
     def _read_shortcut_hidden(
         self,
@@ -584,20 +594,24 @@ class ShortcutMoEBlock(MegatronModule):
         routed_queue,
         drain_routed_queue,
     ):
-        """Run the routed experts on a side stream while the mixer runs on the main stream.
+        """Run the routed experts and their communication on a side stream.
 
-        Every collective stays on the main stream, in the same program order on every rank:
-        the predecessor's and the shared expert's TP / sequence-parallel collectives, and the
-        NVLS dispatcher's metadata exchange, AllGather-V and ReduceScatter-V. These kernels
-        spin-wait on their peers, so if two streams could each have one in flight, two GPUs
-        that schedule them in different orders would wait on each other forever. Only local
-        compute forks to the shortcut stream: the routed experts' grouped GEMMs.
+        Main stream: shortcut read, norm, router and latent projection. Then the mixer and the
+        shared expert, and the residual write with the routed outputs due at this pair.
+        Shortcut stream, in order: dispatch (AllGather-V), the experts, combine
+        (ReduceScatter-V) and, with moe_shortcut_lag > 1, the routed output's latent
+        up-projection. A slow peer then stalls only the shortcut stream; the mixer keeps going.
 
-        Main stream: shortcut read, norm, router and latent projection, then dispatch. Fork the
-        experts, then run the mixer and the shared expert. Join, combine, residual write.
-        The experts read the AllGather-V buffers and may write the ReduceScatter-V buffer; no
-        main-stream work between fork and join touches either, and the next dispatch or
-        combine on them runs after the join.
+        All expert-parallel collectives run on the one shortcut stream, in the same order on
+        every rank. At TP1 the main stream issues no collective. At TP>1 it issues TP
+        collectives, so both streams wait on peers at once; the config then requires
+        symmetric-memory collectives with decoupled barriers, which hold at most one SM while
+        they wait and cannot starve each other (see `setup_inference_overlap`).
+
+        With lag 1 the main stream waits for the pair's own routed output. With a larger lag
+        it waits only for the outputs due at this pair, so up to lag pairs run ahead, except
+        in steps without CUDA graphs (large prefills), which keep one pair in flight so that
+        a large prefill is not slower than with lag 1.
         """
         if attn_recompute_context is not None or moe_recompute_context is not None:
             raise RuntimeError("Shortcut MoE inference cannot use residual-stream recomputation")
@@ -607,39 +621,45 @@ class ShortcutMoEBlock(MegatronModule):
             raise RuntimeError(
                 "Shortcut MoE overlap with speculative decoding requires further testing"
             )
-        shortcut_hidden = hidden_states
         if not isinstance(self.compute_layer, (MambaLayer, TransformerLayer)):
             raise RuntimeError(
                 "Shortcut MoE inference overlap requires a Mamba or Transformer layer"
             )
-        if not isinstance(self.moe_layer.mlp.token_dispatcher, NVLSAllGatherVDispatcher):
+        dispatcher = self.moe_layer.mlp.token_dispatcher
+        if not isinstance(dispatcher, NVLSAllGatherVDispatcher):
             raise RuntimeError("Shortcut MoE inference overlap requires the active NVLS dispatcher")
 
         main_stream = torch.cuda.current_stream()
         shortcut_stream = self._get_moe_overlap_stream()
         with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
-            shortcut_hidden = self._read_shortcut_hidden(shortcut_hidden, recompute_context=None)
+            shortcut_hidden = self._read_shortcut_hidden(hidden_states, recompute_context=None)
             route_input, route_probs = self._moe_router_preprocess(
                 shortcut_hidden=shortcut_hidden,
                 padding_mask=padding_mask,
                 packed_seq_params=packed_seq_params,
                 recompute_context=None,
             )
-            # Dispatch runs on the calling (main) stream, like every other collective.
-            dispatched_input, dispatched_probs = self.moe_layer.mlp.dispatch(
-                route_input, route_probs
-            )
 
-        # Fork after the dispatch: only the experts' local compute runs on the shortcut stream.
+        # Everything the shortcut stream reads that the main stream made. The routing map is
+        # kept by the dispatcher, not returned. Recording them keeps the main stream from
+        # reusing their memory while the shortcut stream, which may run pairs behind, reads it.
         self.route_ready_event.record(main_stream)
         shortcut_stream.wait_event(self.route_ready_event)
-        dispatched_input.record_stream(shortcut_stream)
-        dispatched_probs.record_stream(shortcut_stream)
+        for tensor in (route_input, route_probs, dispatcher.routing_map):
+            tensor.record_stream(shortcut_stream)
+        lagged = routed_queue is not None
         with torch.cuda.stream(shortcut_stream):
             with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
-                routed_output, _ = self.moe_layer.mlp.routed_experts_compute(
+                dispatched_input, dispatched_probs = self.moe_layer.mlp.dispatch(
+                    route_input, route_probs
+                )
+                expert_output, _ = self.moe_layer.mlp.routed_experts_compute(
                     dispatched_input, dispatched_probs
                 )
+                routed_output = self.moe_layer.mlp.combine(expert_output)
+                if lagged:
+                    routed_output = self.moe_layer.mlp.postprocess(routed_output, None)
+        self.routed_ready_event.record(shortcut_stream)
 
         with quant_context_factory(self.compute_layer.config, self.attn_layer_idx):
             compute_output = self._forward_compute_atomic(
@@ -659,19 +679,21 @@ class ShortcutMoEBlock(MegatronModule):
                 packed_seq_params=packed_seq_params,
                 recompute_context=None,
             )
-            # Join the routed experts' compute back onto the main stream, then combine there.
-            main_stream.wait_stream(shortcut_stream)
+            if not lagged or not inference_context.using_cuda_graph_this_step():
+                main_stream.wait_event(self.routed_ready_event)
+            # The main stream reads it, and with a lag frees it, after the shortcut stream.
             routed_output.record_stream(main_stream)
-            combined_output = self.moe_layer.mlp.combine(routed_output)
             return self._postprocess(
                 residual=residual,
-                combined_output=combined_output,
+                combined_output=None if lagged else routed_output,
                 shared_expert_output=shared_expert_output,
                 mlp_state=mlp_state,
                 packed_seq_params=packed_seq_params,
                 moe_unflatten_mbs=moe_unflatten_mbs,
                 recompute_context=None,
                 routed_queue=routed_queue,
+                routed_output=routed_output if lagged else None,
+                routed_ready_event=self.routed_ready_event if lagged else None,
                 drain_routed_queue=drain_routed_queue,
             )
 

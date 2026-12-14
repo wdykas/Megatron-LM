@@ -2,20 +2,25 @@
 
 """Shortcut-MoE inference overlap at tensor-parallel size 2.
 
-With overlap, only routed expert compute runs on a side stream. Routing, NVLS dispatch
-and combine, the paired GDP or attention layer and the shared expert run on the calling
-stream, together with every TP sequence-parallel collective. The kernels and their inputs
-are the same as in the serial schedule, so the generated tokens and their log-probs must
+With overlap, NVLS dispatch, the routed experts and combine run on a side stream, while
+routing, the paired GDP or attention layer, the shared expert and every TP
+sequence-parallel collective run on the calling stream. Both streams then wait on peer
+GPUs, so every collective inside the decoder layers runs in symmetric memory with
+decoupled barriers, and none of them may run in NCCL. The kernels and their inputs are
+the same as in the serial schedule, so the generated tokens and their log-probs must
 match it exactly, in eager mode and with CUDA graphs, for expert-tensor-parallel and
-expert-parallel layouts.
+expert-parallel layouts and shortcut lags 1 and 2.
 """
 
+import contextlib
 import gc
 import random
 import types
+from unittest import mock
 
 import pytest
 import torch
+import torch.distributed as dist
 
 from megatron.core.activations import squared_relu
 from megatron.core.inference.config import InferenceConfig, MambaInferenceStateConfig
@@ -36,7 +41,6 @@ from megatron.core.models.hybrid.hybrid_layer_specs import (
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
 from megatron.core.ssm.packed_seq_helpers import check_fla_sequence_packing_support
-from megatron.core.tensor_parallel import inference_layers
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.attention import HAVE_FA3
 from megatron.core.transformer.enums import AttnBackend
@@ -63,15 +67,63 @@ NUM_TOKENS_TO_GENERATE = 8
 _SM90 = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
 _FLASH_VERSION = (3 if HAVE_FA3 else None) if _SM90 else FLASH_ATTENTION_VERSION
 
-# (expert TP, EP, TP collectives, layer pattern) at TP 2. "nccl" forces the TP layers onto
-# their NCCL fallback. NCCL TP and NVLS dispatch collectives both run on the calling stream.
-# "*E*E" pairs each MoE with attention; "ME*E" also pairs one with GDP.
+# (expert TP, EP, layer pattern) at TP 2. "*E*E" pairs each MoE with attention; "ME*E" also
+# pairs one with GDP.
 LAYOUTS = [
-    pytest.param(2, 1, "nvls", "*E*E", id="tp2_etp2"),
-    pytest.param(1, 2, "nvls", "*E*E", id="tp2_ep2"),
-    pytest.param(2, 1, "nccl", "*E*E", id="tp2_etp2_nccl_tp"),
-    pytest.param(2, 1, "nvls", "ME*E", id="tp2_etp2_gdp"),
+    pytest.param(2, 1, "*E*E", id="tp2_etp2"),
+    pytest.param(1, 2, "*E*E", id="tp2_ep2"),
+    pytest.param(2, 1, "ME*E", id="tp2_etp2_gdp"),
 ]
+
+
+@contextlib.contextmanager
+def _count_captured_nccl_collectives(counts, layers):
+    """Count NCCL collectives captured into a CUDA graph inside `layers`.
+
+    Only the decoder layers run collectives on two streams at once; the embedding and the
+    output layer run on one stream and may use NCCL."""
+    from megatron.core.tensor_parallel import mappings
+
+    in_layers = []
+
+    def enter(*_):
+        in_layers.append(True)
+
+    def leave(*_):
+        in_layers.pop()
+
+    handles = []
+    for layer in layers:
+        handles.append(layer.register_forward_pre_hook(enter))
+        handles.append(layer.register_forward_hook(leave))
+
+    def counting(name, real):
+        def wrapped(*args, **kwargs):
+            if in_layers and torch.cuda.is_current_stream_capturing():
+                counts[name] = counts.get(name, 0) + 1
+            return real(*args, **kwargs)
+
+        return wrapped
+
+    targets = [
+        (dist, name)
+        for name in (
+            "all_reduce",
+            "all_gather_into_tensor",
+            "all_gather",
+            "reduce_scatter_tensor",
+            "all_to_all_single",
+            "broadcast",
+        )
+    ]
+    targets += [(mappings, "dist_all_gather_func"), (mappings, "dist_reduce_scatter_func")]
+    with contextlib.ExitStack() as stack:
+        stack.callback(lambda: [handle.remove() for handle in handles])
+        for owner, name in targets:
+            stack.enter_context(
+                mock.patch.object(owner, name, counting(name, getattr(owner, name)))
+            )
+        yield
 
 
 @pytest.mark.internal
@@ -100,7 +152,7 @@ class TestShortcutMoEOverlapTP:
         SymmetricMemoryManager.destroy()
         Utils.destroy_model_parallel()
 
-    def _create_model(self, expert_tp, ep, pattern):
+    def _create_model(self, expert_tp, ep, pattern, lag):
         torch.manual_seed(1234)
         config = TransformerConfig(
             params_dtype=torch.bfloat16,
@@ -120,6 +172,7 @@ class TestShortcutMoEOverlapTP:
             moe_router_dtype="fp32",
             moe_token_dispatcher_type="alltoall",
             moe_shortcut_connection=True,
+            moe_shortcut_lag=lag,
             moe_shared_expert_intermediate_size=512,
             moe_shortcut_post_norm=True,
             wide_residual=WideResidualConfig(num_streams=3),
@@ -173,6 +226,7 @@ class TestShortcutMoEOverlapTP:
                 use_cuda_graphs_for_non_decode_steps=True,
                 sampling_backend="torch",
                 inference_shortcut_moe_overlap=overlap,
+                symm_mem_decoupled_barriers=overlap,
             ),
         )
         wrapper = GPTInferenceWrapper(model, context)
@@ -222,9 +276,10 @@ class TestShortcutMoEOverlapTP:
                 )
         return finished, graphed
 
-    @pytest.mark.parametrize("expert_tp,ep,tp_comm,pattern", LAYOUTS)
+    @pytest.mark.parametrize("lag", [1, 2])
+    @pytest.mark.parametrize("expert_tp,ep,pattern", LAYOUTS)
     @torch.inference_mode()
-    def test_overlap_matches_serial(self, monkeypatch, expert_tp, ep, tp_comm, pattern):
+    def test_overlap_matches_serial(self, monkeypatch, expert_tp, ep, pattern, lag):
         if "M" in pattern:
             if not HAVE_GDP_DEPS:
                 pytest.skip("GDP requires fla + mamba_ssm + einops")
@@ -241,8 +296,6 @@ class TestShortcutMoEOverlapTP:
         model_parallel_cuda_manual_seed(
             seed=123, inference_rng_tracker=True, use_cudagraphable_rng=False, force_reset_rng=True
         )
-        if tp_comm == "nccl":
-            monkeypatch.setattr(inference_layers, "are_tensors_nvls_eligible", lambda *t: False)
         overlap_calls = []
         overlap_forward = ShortcutMoEBlock._forward_inference_overlap
 
@@ -254,7 +307,7 @@ class TestShortcutMoEOverlapTP:
             ShortcutMoEBlock, "_forward_inference_overlap", counting_overlap_forward
         )
 
-        model = self._model = self._create_model(expert_tp, ep, pattern)
+        model = self._model = self._create_model(expert_tp, ep, pattern, lag)
         device = torch.cuda.current_device()
         # Same prompts on every rank (seeded above); none a multiple of the GDP chunk size.
         prompts = [
@@ -266,9 +319,12 @@ class TestShortcutMoEOverlapTP:
                 self._build_engine(model, num_cuda_graphs, overlap=False), prompts
             )
             assert not overlap_calls
-            overlapped, overlap_graphed = self._run(
-                self._build_engine(model, num_cuda_graphs, overlap=True), prompts
-            )
+            captured_nccl = {}
+            with _count_captured_nccl_collectives(captured_nccl, model.decoder.layers):
+                overlapped, overlap_graphed = self._run(
+                    self._build_engine(model, num_cuda_graphs, overlap=True), prompts
+                )
+            assert not captured_nccl, captured_nccl
             assert overlap_calls, "the overlap schedule never ran"
             overlap_calls.clear()
 

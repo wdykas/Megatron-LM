@@ -949,7 +949,9 @@ class InferenceConfig:
     """
 
     inference_shortcut_moe_overlap: bool = False
-    """Overlap routed Shortcut MoE work with the ordinary predecessor forward."""
+    """Overlap routed Shortcut MoE work with the ordinary predecessor forward. The routed
+    experts and their expert-parallel dispatch and combine run on a side stream. At TP>1 this
+    needs symm_mem_decoupled_barriers and CUDA_DEVICE_MAX_CONNECTIONS > 1."""
 
     def validate_symm_mem_decoupled_barriers(self, model_config) -> None:
         """With decoupled barriers, the layers' TP collectives may not fall back to NCCL
@@ -1000,10 +1002,19 @@ class InferenceConfig:
             )
         if model_config.context_parallel_size != 1:
             raise ValueError("inference_shortcut_moe_overlap requires CP=1")
-        # TP > 1 is safe because every TP-group collective stays on the main stream: see
-        # ShortcutMoEBlock._forward_inference_overlap. These checks keep it that way.
-        if model_config.tensor_model_parallel_size > 1 and not model_config.sequence_parallel:
-            raise ValueError("inference_shortcut_moe_overlap with TP>1 requires sequence_parallel")
+        # The expert-parallel collectives run on the shortcut stream. At TP>1 the main stream
+        # runs TP collectives at the same time, so every collective must wait on peers in a
+        # one-block barrier (see ShortcutMoEBlock._forward_inference_overlap).
+        if model_config.tensor_model_parallel_size > 1:
+            if not model_config.sequence_parallel:
+                raise ValueError(
+                    "inference_shortcut_moe_overlap with TP>1 requires sequence_parallel"
+                )
+            if not self.symm_mem_decoupled_barriers:
+                raise ValueError(
+                    "inference_shortcut_moe_overlap with TP>1 requires "
+                    "symm_mem_decoupled_barriers=True"
+                )
         if model_config.moe_shared_expert_overlap:
             # Would run the shared expert's TP collectives on a third stream.
             raise ValueError(

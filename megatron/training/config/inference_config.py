@@ -446,6 +446,10 @@ class InferenceSetupConfig:
 
         return InferenceConfig(
             inference_shortcut_moe_overlap=self.inference_shortcut_moe_overlap,
+            # At TP>1 the overlap runs collectives on two streams, which needs the barriers
+            # that hold at most one SM (see InferenceConfig.validate_shortcut_moe_model).
+            symm_mem_decoupled_barriers=self.inference_shortcut_moe_overlap
+            and model_config.tensor_model_parallel_size > 1,
             verbose=verbose,
             block_size_tokens=self.inference_dynamic_batching_block_size,
             buffer_size_gb=self.inference_dynamic_batching_buffer_size_gb,
