@@ -479,6 +479,8 @@ def test_inference_moe_stream_has_default_priority(monkeypatch):
     monkeypatch.setattr(
         torch.cuda, "green_contexts", SimpleNamespace(SUPPORTED=False), raising=False
     )
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: SimpleNamespace(cuda_stream=0))
+    monkeypatch.setattr(ShortcutMoEBlock, "_green_side_streams", {})
     monkeypatch.setattr(torch.cuda, "Stream", make_stream)
 
     moe_stream = ShortcutMoEBlock._get_moe_overlap_stream()
