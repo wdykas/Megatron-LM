@@ -334,7 +334,8 @@ class TestVerifySpeculativeTokens:
         return input_tokens, output_tokens
 
     @pytest.mark.parametrize(
-        "num_decode,num_prefill,num_spec", [(1, 0, 2), (3, 0, 2), (3, 2, 2), (0, 3, 2), (5, 3, 4)]
+        "num_decode,num_prefill,num_spec",
+        [(1, 0, 2), (16, 0, 2), (0, 1, 2), (3, 0, 2), (3, 2, 2), (0, 3, 2), (5, 3, 4)],
     )
     def test_basic(self, num_decode, num_prefill, num_spec):
         input_tokens, output_tokens = self._make_scenario(num_decode, num_prefill, num_spec)
@@ -457,7 +458,7 @@ class TestPrepareNextForwardPass:
 
     @pytest.mark.parametrize(
         "num_decode,num_prefill,num_spec",
-        [(1, 0, 2), (3, 0, 2), (3, 2, 2), (2, 2, 3), (0, 3, 2), (5, 3, 4)],
+        [(1, 0, 2), (16, 0, 2), (0, 1, 2), (3, 0, 2), (3, 2, 2), (2, 2, 3), (0, 3, 2), (5, 3, 4)],
     )
     def test_basic(self, num_decode, num_prefill, num_spec):
         output_tokens, required_logit_indices, input_tokens, accepted_mask, last_one_indices = (
@@ -795,7 +796,8 @@ class TestMtpDraftStepMetadata:
                 meta.advance_decode_step()
 
     @pytest.mark.parametrize(
-        "active_request_count, padded_count", [(1, 1), (5, 8), (8, 8), (13, 16), (64, 64)]
+        "active_request_count, padded_count",
+        [(1, 1), (1, 16), (16, 16), (5, 8), (8, 8), (13, 16), (64, 64)],
     )
     @pytest.mark.parametrize("block_size_tokens", [16, 64])
     @pytest.mark.parametrize("num_cols", [4, 33, 130])
@@ -1008,7 +1010,8 @@ class TestMtpCommitStepMetadata:
                 assert torch.equal(getattr(view, name), ref), (name, count_on_gpu)
 
     @pytest.mark.parametrize(
-        "active_request_count, padded_count", [(1, 1), (5, 8), (8, 8), (13, 16), (64, 64)]
+        "active_request_count, padded_count",
+        [(1, 1), (1, 16), (16, 16), (5, 8), (8, 8), (13, 16), (64, 64)],
     )
     @pytest.mark.parametrize("num_slots", [1, 2, 3, 12])
     @pytest.mark.parametrize("block_size_tokens", [16, 64])

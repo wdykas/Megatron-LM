@@ -41,6 +41,7 @@ from megatron.core.inference.communication.torch_symm_triton.kernel_config impor
 from megatron.core.inference.moe import InferenceGroupedGemmBackend, batch_invariant
 from megatron.core.inference.moe.metadata import fused_metadata_update
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
+from megatron.core.inference.thread_state import ThreadScopedMeta
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import (
     gather_from_sequence_parallel_region,
@@ -115,7 +116,7 @@ def dispatched_row_bound(
     return rows_per_rank * tp_ep_size
 
 
-class InferenceAllGatherDispatcherBase(MoEAllGatherTokenDispatcher):
+class InferenceAllGatherDispatcherBase(MoEAllGatherTokenDispatcher, metaclass=ThreadScopedMeta):
     """Minimal base for inference AllGather token dispatchers.
 
     Exists for isinstance checks and to expose _valid_tokens_tensor — the single
@@ -128,6 +129,7 @@ class InferenceAllGatherDispatcherBase(MoEAllGatherTokenDispatcher):
     # Written in-place each step so CUDA graph replay sees a stable address.
     # NVLSAllGatherVDispatcher points this at _step_metadata[0:1] on first init
     # so that experts.py can always call _valid_tokens() on this base class.
+    _thread_scoped = ("_valid_tokens_tensor", "_host_valid_tokens_estimate")
     _valid_tokens_tensor: Optional[torch.Tensor] = None
 
     # Host-side estimate of the total valid token count across all EP ranks.
@@ -383,6 +385,19 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
     # Written in-place each step for stable CUDA graph addresses.
     # _valid_tokens_tensor on the base is pointed at _step_metadata[0:1] on first
     # init, so experts.py can read valid_tokens via the base class interface.
+    _symm_metadata = None
+    _thread_scoped = (
+        "_step_metadata",
+        "_per_rank_worst_case_token_count",
+        "_real_token_count_tensor",
+        "_symm_agv_hidden",
+        "_symm_agv_routing",
+        "_symm_agv_probs",
+        "_symm_rsv",
+        "_symm_metadata",
+        "_ep_invariant_combine",
+        "_ep_max_num_blocks",
+    )
     _step_metadata: Optional[torch.Tensor] = None  # [3] int32
     _per_rank_worst_case_token_count: int = 2048  # round_up_tokens(max_tokens) // tp_size
 

@@ -31,7 +31,7 @@ from megatron.core.inference.text_generation_controllers.mtp_utils_triton import
     mtp_draft_tail,
     mtp_stage_fixed_inputs,
 )
-from megatron.core.inference.utils import InferenceMode
+from megatron.core.inference.utils import InferenceMode, symmetric_collectives_required
 from megatron.core.parallel_state import TeardownStage, register_model_parallel_teardown
 from megatron.core.tensor_parallel.inference_layers import (
     inference_gather_from_sequence_parallel_region,
@@ -684,7 +684,10 @@ class MTPControllerMixin:
             return self._new_mtp_commit_inputs(padded_count)
         hidden_rows = rows // self._tp_size if self._sp_enabled else rows
         return (
-            self._mtp_commit_hidden_buf[:hidden_rows],
+            # Capture can run in inference mode with a buffer allocated outside it.
+            # Give forward_single_position a viewless alias so make_viewless_tensor
+            # does not mix the two tensor types before RMSNorm. Keep the same storage.
+            self._mtp_commit_hidden_buf[:hidden_rows].detach(),
             self._mtp_commit_token_ids_buf[:, :rows],
             self._mtp_commit_position_ids_buf[:, :rows],
             self._mtp_commit_draft_rows_buf[:padded_count],
@@ -1564,10 +1567,16 @@ class MTPControllerMixin:
             .to(context.gpu_view.mha_block_table.dtype)
         )
 
-        padded_total = total
-        if self._sp_enabled:
-            padded_total = round_up_to_nearest_multiple(total, self._tp_size)
+        padded_total = (
+            round_up_to_nearest_multiple(total, self._tp_size) if self._sp_enabled else total
+        )
+        if symmetric_collectives_required() and context.using_cuda_graph_this_step():
+            # Reuse the base graph's warmed MoE shapes. A new eager specialization
+            # can synchronize the device while the other worker waits on peers.
+            padded_total = context.padded_active_token_count
+        if padded_total > total:
             packed_hidden = F.pad(packed_hidden, (0, 0, 0, 0, 0, padded_total - total))
+        if self._sp_enabled:
             packed_hidden = scatter_to_sequence_parallel_region(
                 packed_hidden, group=self.inference_wrapped_model.tp_group
             )

@@ -24,6 +24,8 @@ import torch
 
 from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.extensions.transformer_engine import TENorm
+from megatron.core.inference.coresident.green_context import sibling_stream
+from megatron.core.inference.thread_state import ThreadScopedMeta
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols as LayerSymbols
 from megatron.core.ssm.gdn_layer_config import GDNLayerConfig
@@ -146,17 +148,37 @@ def group_layers_into_shortcut_blocks(
 _FLASHINFER_MOE_RESERVED_SMS_ENV = "FLASHINFER_TRTLLM_MOE_OVERLAP_RESERVED_SMS"
 
 
-class ShortcutMoEBlock(MegatronModule):
+class ShortcutMoEBlock(MegatronModule, metaclass=ThreadScopedMeta):
     """Own and execute one attention-layer/shortcut-MoE pair."""
 
+    # Each thread state (see `megatron.core.inference.thread_state`) gets its own stream, so
+    # threads never queue work behind each other.
     _parallel_stream: torch.cuda.Stream | None = None
     _moe_overlap_stream: torch.cuda.Stream | None = None
     # Keeps the inference routed-expert stream's green context alive for the process lifetime.
     _moe_green_context = None
+    # Maps a calling stream to a side stream on the same green context. The value is None
+    # when the caller is on the primary context.
+    _green_side_streams: dict = {}
+    _thread_scoped = ("_parallel_stream", "_green_side_streams")
 
     @classmethod
     def _get_a2a_overlap_stream(cls) -> torch.cuda.Stream:
-        """Return the process-wide high-priority shortcut stream."""
+        """Return the side stream that shortcut MoE work runs on for the calling stream.
+
+        A caller on the primary context gets a shared high-priority stream. A caller on a
+        green context gets a side stream of that same green context instead. This keeps the
+        forked work on the caller's SMs, because a CUDA graph runs each kernel on the SMs of
+        the stream it was captured on. That side stream has default priority, the only one
+        PyTorch offers for green contexts.
+        """
+        current = torch.cuda.current_stream()
+        streams = cls._green_side_streams
+        if current.cuda_stream not in streams:
+            streams[current.cuda_stream] = sibling_stream(current)
+        side = streams[current.cuda_stream]
+        if side is not None:
+            return side
         if cls._parallel_stream is None:
             cls._parallel_stream = torch.cuda.Stream(priority=-1)
         return cls._parallel_stream
@@ -206,6 +228,18 @@ class ShortcutMoEBlock(MegatronModule):
         device = torch.cuda.current_device()
         sm_count = torch.cuda.get_device_properties(device).multi_processor_count
         num_sms = cls._moe_overlap_sm_count(sm_count)
+        cls.reserve_routing_sms(num_sms)
+        cls._moe_green_context = green_contexts.GreenContext.create(
+            num_sms=num_sms, device_id=device
+        )
+        return cls._moe_green_context.Stream()
+
+    @staticmethod
+    def reserve_routing_sms(num_sms: int) -> None:
+        """Size the cooperative FlashInfer grid before its first launch."""
+        sm_count = torch.cuda.get_device_properties(
+            torch.cuda.current_device()
+        ).multi_processor_count
         reserved = os.environ.get(_FLASHINFER_MOE_RESERVED_SMS_ENV)
         if reserved is None:
             os.environ[_FLASHINFER_MOE_RESERVED_SMS_ENV] = str(sm_count - num_sms)
@@ -215,10 +249,6 @@ class ShortcutMoEBlock(MegatronModule):
                 f"routing launch more blocks than the {num_sms} SMs of the routed-expert green "
                 f"context; it must be at least {sm_count - num_sms} (or unset)"
             )
-        cls._moe_green_context = green_contexts.GreenContext.create(
-            num_sms=num_sms, device_id=device
-        )
-        return cls._moe_green_context.Stream()
 
     def __init__(
         self,
@@ -683,7 +713,13 @@ class ShortcutMoEBlock(MegatronModule):
             raise RuntimeError("Shortcut MoE inference overlap requires the active NVLS dispatcher")
 
         main_stream = torch.cuda.current_stream()
-        shortcut_stream = self._get_moe_overlap_stream()
+        # The prefill worker must keep the routed path on its current SM partition.
+        # Decode and disaggregated workers retain their fixed expert partition.
+        shortcut_stream = (
+            self._get_a2a_overlap_stream()
+            if getattr(inference_context, "_shared_cache", None) is not None
+            else self._get_moe_overlap_stream()
+        )
         if shortcut_input is None:
             with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
                 shortcut_input = self._read_shortcut_hidden(hidden_states, recompute_context=None)

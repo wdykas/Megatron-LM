@@ -42,6 +42,7 @@ from megatron.core.transformer.attention import SelfAttention
 from megatron.core.transformer.enums import InferenceCudaGraphScope
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.moe.token_dispatcher_inference import NVLSAllGatherVDispatcher
+from megatron.core.utils import make_viewless_tensor
 
 DEVICE = "cuda"
 HIDDEN_SIZE = 8
@@ -1053,6 +1054,18 @@ class TestGraphedCommitPass:
         base_position = torch.tensor([10, 20, 30], dtype=torch.int64, device=DEVICE)
         controller._compute_serial_mtp_and_sample(base_position=base_position)
         return base_position
+
+    def test_commit_hidden_view_during_inference_capture(self):
+        """The controller is built outside inference mode, then capture runs inside it."""
+        with torch.inference_mode(False):
+            controller, _, _ = self._setup()
+        with torch.inference_mode():
+            hidden, *_ = controller._mtp_commit_graph_inputs(self.PADDED)
+            # forward_single_position makes its input viewless before RMSNorm flattens it.
+            hidden = make_viewless_tensor(hidden, requires_grad=False, keep_graph=False)
+            flat = hidden.view(-1, HIDDEN_SIZE)
+            assert flat.shape == (self.PADDED * (self.NUM_SPEC + 1), HIDDEN_SIZE)
+            assert flat.data_ptr() == controller._mtp_commit_hidden_buf.data_ptr()
 
     def _expected(self, row_map=None, last_accepted=None):
         """The fixed layout's inputs: slot j < a_r reads main row r*(S+1)+j and the input token
