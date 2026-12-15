@@ -136,7 +136,9 @@ def test_attribute_assignment_without_a_thread_state_is_unchanged(monkeypatch):
 
 
 def test_inference_singletons_are_thread_scoped():
-    sentinel = object()
+    from types import SimpleNamespace
+
+    sentinel = SimpleNamespace(symm_mem_hdl=None)
     with thread_state_scope("prefill"):
         SymmetricMemoryManager._buffers["ep_agv_h"] = sentinel
         NVLSAllGatherVDispatcher._per_rank_worst_case_token_count = 8192

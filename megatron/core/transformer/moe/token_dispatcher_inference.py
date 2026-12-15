@@ -718,7 +718,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         agv_r = self.__class__._symm_agv_routing
         agv_p = self.__class__._symm_agv_probs
 
-        per_rank_max = self._per_rank_worst_case_token_count
+        per_rank_max = self.__class__._per_rank_worst_case_token_count
         global_max = per_rank_max * self.tp_size * self.ep_size
         rank_token_offset = self._rank_token_offset()
         ep_max_tokens = self._ep_max_tokens()
@@ -843,7 +843,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
             rsv["handle"],
             rank_token_offset=self._rank_token_offset(),
             ep_max_tokens=self._ep_max_tokens(),
-            per_rank_max_tokens=self._per_rank_worst_case_token_count,
+            per_rank_max_tokens=self.__class__._per_rank_worst_case_token_count,
             pairwise_tree=ep_invariant,
             **grid_kwargs,
         )
