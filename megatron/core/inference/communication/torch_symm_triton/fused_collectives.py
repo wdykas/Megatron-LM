@@ -2,7 +2,7 @@
 
 import torch
 
-from .barrier import barrier_ptrs, symm_mem_sync_end, symm_mem_sync_start
+from .barrier import barrier_ptrs, inline_start_barrier, symm_mem_sync_end, symm_mem_sync_start
 from .kernel_config import SYMM_MEM_KERNEL_CONFIG
 from .multimem_asm import add_v8_bf16_from_u32, asm_rsqrt, ld_128, st_128
 from .utils import sync_threads
@@ -127,11 +127,13 @@ def _multimem_reduce_scatter_residual_add_kernel(
     NUMEL_PER_THREAD: tl.constexpr,
     RANK: tl.constexpr,
     WORLD_SIZE: tl.constexpr,
+    INLINE_START: tl.constexpr = True,
 ):
-    symm_mem_sync_start(
-        barrier_mc_ptr, barrier_local_ptr, tl.num_programs(axis=0), RANK, WORLD_SIZE
-    )
-    sync_threads()
+    if INLINE_START:
+        symm_mem_sync_start(
+            barrier_mc_ptr, barrier_local_ptr, tl.num_programs(axis=0), RANK, WORLD_SIZE
+        )
+        sync_threads()
 
     pid = tl.program_id(axis=0)
     tid = tl.arange(0, BLOCK_SIZE)
@@ -266,6 +268,7 @@ def fused_multimem_rs_add_norm_ag(
         BLOCK_SIZE=block_size,
         NUMEL_PER_THREAD=numel_per_thread,
         RANK=symm_mem_hdl.rank,
+        INLINE_START=inline_start_barrier(symm_mem_hdl),
         WORLD_SIZE=symm_mem_hdl.world_size,
         num_warps=num_warps,
     )

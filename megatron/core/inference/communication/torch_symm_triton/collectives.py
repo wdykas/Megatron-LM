@@ -23,7 +23,7 @@ try:
 except ImportError:
     _SymmetricMemory = MagicMock()
 
-from .barrier import barrier_ptrs, symm_mem_sync_end, symm_mem_sync_start
+from .barrier import barrier_ptrs, inline_start_barrier, symm_mem_sync_end, symm_mem_sync_start
 from .kernel_config import SYMM_MEM_KERNEL_CONFIG
 from .multimem_asm import ld_128, st_128
 from .utils import are_tensors_nvls_eligible, get_flat_tid, sync_threads
@@ -177,6 +177,7 @@ def _multimem_reduce_scatter_kernel(
     WORLD_SIZE: tl.constexpr,
     REDUCE_F32: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
+    INLINE_START: tl.constexpr = True,
 ):
     """
     Triton kernel to perform multicast reduce-scatter over nvlink using multimem instructions.
@@ -184,10 +185,11 @@ def _multimem_reduce_scatter_kernel(
     """
     if USE_PDL:
         gdc_wait()
-    symm_mem_sync_start(
-        barrier_mc_ptr, barrier_local_ptr, tl.num_programs(axis=0), RANK, WORLD_SIZE
-    )
-    sync_threads()
+    if INLINE_START:
+        symm_mem_sync_start(
+            barrier_mc_ptr, barrier_local_ptr, tl.num_programs(axis=0), RANK, WORLD_SIZE
+        )
+        sync_threads()
 
     pid = tl.program_id(axis=0)
     tid = get_flat_tid()
@@ -282,7 +284,7 @@ def multimem_all_gather(
         NUMEL_PER_THREAD=numel_per_thread,
         RANK=symm_mem_hdl.rank,
         WORLD_SIZE=symm_mem_hdl.world_size,
-        BARRIER_BEFORE=barrier_before,
+        BARRIER_BEFORE=barrier_before and inline_start_barrier(symm_mem_hdl),
         num_warps=config["num_warps"],
         **pdl_kwargs(),
     )
@@ -383,6 +385,7 @@ def multimem_reduce_scatter(
         BLOCK_SIZE=config["BLOCK_SIZE"],
         NUMEL_PER_THREAD=numel_per_thread,
         RANK=symm_mem_hdl.rank,
+        INLINE_START=inline_start_barrier(symm_mem_hdl),
         WORLD_SIZE=symm_mem_hdl.world_size,
         num_warps=config["num_warps"],
         REDUCE_F32=reduce_f32,

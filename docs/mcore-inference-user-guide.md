@@ -968,8 +968,8 @@ Pinning can affect performance and does not guarantee batch-invariant results.
 **Avoiding deadlock.** Symmetric-memory collectives synchronize with peer GPUs. A collective
 that spins inside every block could hold the SMs that the other thread's kernels need, while
 the reverse happens on a peer GPU. To prevent this, co-resident engines run each
-collective's barrier as a separate one-block kernel (`symm_mem_decoupled_barriers`,
-`SymmetricMemory.barrier()`). A waiting thread then holds at most one SM. A barrier waits
+collective's entry barrier as a separate one-block kernel (`symm_mem_decoupled_barriers`,
+`SymmetricMemory.barrier()`). A waiting thread then holds at most one SM. Only the last block waits at the fused exit barrier. The entry barrier waits
 for its peers no longer than the default process group's timeout. If a peer's process
 dies, the other ranks fail with a CUDA error once that time passes, instead of hanging.
 

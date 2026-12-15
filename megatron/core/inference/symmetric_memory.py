@@ -293,9 +293,9 @@ class SymmetricMemoryManager(metaclass=ThreadScopedMeta):
 
     @classmethod
     def set_decoupled_barriers(cls, enabled: bool) -> None:
-        """Set whether collectives over these buffers sync in one-block barrier kernels.
+        """Set whether collectives over these buffers start with one-block barrier kernels.
 
-        See `torch_symm_triton.barrier.symm_mem_sync_if`. It is set from
+        See `torch_symm_triton.barrier.inline_start_barrier`. It is set from
         `InferenceConfig.symm_mem_decoupled_barriers` when an engine is built, and it holds
         for the calling thread's state. The barriers wait for peers as long as an NCCL
         collective would, which is the default process group's timeout (see

@@ -37,7 +37,7 @@ try:
 except ImportError:
     _SymmetricMemory = MagicMock()
 
-from .barrier import barrier_ptrs, symm_mem_sync_end, symm_mem_sync_start
+from .barrier import barrier_ptrs, inline_start_barrier, symm_mem_sync_end, symm_mem_sync_start
 from .kernel_config import SYMM_MEM_KERNEL_CONFIG
 from .multimem_asm import ld_64, ld_128, st_64, st_128
 from .utils import is_device_nvls_capable, sync_threads
@@ -172,6 +172,7 @@ def _multimem_reduce_scatter_v_kernel(
     sp_multicast_ptr=None,
     sp_row_offset=0,
     SP_NUMEL_PER_TOKEN: tl.constexpr = 0,
+    INLINE_START: tl.constexpr = True,
 ):
     """Variable-count multicast reduce-scatter kernel. One CTA processes one token.
 
@@ -218,14 +219,15 @@ def _multimem_reduce_scatter_v_kernel(
     # Wait for all ranks to have written their expert GEMM outputs to symm_mem
     # before any rank starts the reduce-load.
     # Blocks with pid >= ep_max_tokens returned above without reaching the barrier.
-    symm_mem_sync_start(
-        barrier_mc_ptr,
-        barrier_local_ptr,
-        tl.minimum(tl.num_programs(axis=0), ep_max_tokens),
-        RANK,
-        WORLD_SIZE,
-    )
-    sync_threads()
+    if INLINE_START:
+        symm_mem_sync_start(
+            barrier_mc_ptr,
+            barrier_local_ptr,
+            tl.minimum(tl.num_programs(axis=0), ep_max_tokens),
+            RANK,
+            WORLD_SIZE,
+        )
+        sync_threads()
 
     tid = tl.arange(0, BLOCK_SIZE)
     rank_token_offset = tl.load(rank_token_offset_ptr)
@@ -416,6 +418,7 @@ def multimem_reduce_scatter_v(
         BLOCK_SIZE=block_size,
         NUMEL_PER_THREAD=numel_per_thread,
         RANK=symm_mem_hdl.rank,
+        INLINE_START=inline_start_barrier(symm_mem_hdl),
         WORLD_SIZE=symm_mem_hdl.world_size,
         REDUCE_F32=reduce_f32,
         num_warps=num_warps,

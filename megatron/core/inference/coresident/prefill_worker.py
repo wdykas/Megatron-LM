@@ -89,9 +89,9 @@ def coresident_configs(config: InferenceConfig) -> Tuple[InferenceConfig, Infere
     """Return the engine's and the prefill worker's configs for a co-resident engine.
 
     The engine only decodes: one verification window per request, with decode CUDA graphs only.
-    The worker prefills with the caller's step budget. Both wrap symmetric-memory
-    collectives in separate barrier kernels, so neither thread's work can wait on the
-    other's (see `torch_symm_triton.barrier.symm_mem_sync_if`).
+    The worker prefills with the caller's step budget. Both run the entry barriers of symmetric-memory
+    collectives in separate kernels, so neither thread's work can wait on the
+    other's (see `torch_symm_triton.barrier.inline_start_barrier`).
     """
     if config.max_requests is None:
         raise ValueError("Co-resident prefill requires an explicit max_requests")

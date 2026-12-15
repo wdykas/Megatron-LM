@@ -189,6 +189,21 @@ def unregister_barrier_state(symm_mem_hdl) -> None:
     _BARRIER_STATE_OFFSETS.pop(id(symm_mem_hdl), None)
 
 
+def inline_start_barrier(handle) -> bool:
+    """Return whether the collective must run its own entry barrier.
+
+    A spinning entry grid can occupy every SM available to another inference
+    stream. Synchronize in a single block first when sharing the GPU. The exit
+    barrier already waits only in the last block, so keep that one fused.
+    """
+    from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
+
+    if not SymmetricMemoryManager.decoupled_barriers():
+        return True
+    handle.barrier(timeout_ms=SymmetricMemoryManager.barrier_timeout_ms())
+    return False
+
+
 def barrier_ptrs(symm_mem_hdl) -> tuple:
     """(multicast, local) addresses of a symmetric buffer's barrier state, as passed to
     symm_mem_sync_start / symm_mem_sync_end."""
