@@ -215,7 +215,10 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
             # survive suspend and resume.
             self._prefill_levels = levels
             self.sm_scheduler = SmScheduler(levels[-1], levels)
-            # Sent when the engine has no prompts for a round.
+            # Every rank joins a peer's prefill, even without local prompts. During decode
+            # vote for the smallest partition. The group takes the largest partition vote
+            # and uses the whole device only if no peer asks for a partition.
+            self._decode_only_round = Round(prompts=[], level=0, tokens=0)
             self._empty_round = Round(prompts=[], level=len(levels) - 1, tokens=0)
         self.sm_scheduler.pause()
 
@@ -475,7 +478,8 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         # them has prompts.
         tokens = self._start_wave() if running else 0
         if not self._wave:
-            self._rounds.put(self._empty_round)
+            decoding = running and self.context.total_request_count
+            self._rounds.put(self._decode_only_round if decoding else self._empty_round)
             return
         prefill_sms = scheduler.decide(
             SmState(

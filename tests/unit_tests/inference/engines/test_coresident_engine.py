@@ -640,6 +640,35 @@ def test_a_failing_rank_fails_the_server(failure):
     assert "Traceback" in output
 
 
+def test_decode_only_rank_limits_a_peers_prefill():
+    """An empty local wave must still protect decode from a peer's full-device forward."""
+    sent = []
+    levels = [types.SimpleNamespace(sm_count=n) for n in (48, 96, 152)]
+    worker = types.SimpleNamespace(
+        executor=types.SimpleNamespace(sm_levels=levels),
+        start=lambda *_: (types.SimpleNamespace(put=sent.append), None),
+    )
+    engine = types.SimpleNamespace(
+        _ready=types.SimpleNamespace(record=lambda: None),
+        _worker=worker,
+        _prefill_levels=None,
+        context=types.SimpleNamespace(total_request_count=1),
+        waiting_request_ids=[],
+        _wave=[],
+        state=EngineState.RUNNING,
+        _finish_round=lambda: None,
+        _start_wave=lambda: 0,
+    )
+    CoresidentDynamicInferenceEngine._start_prefill(engine)
+    for count in (1, 0, 2):
+        engine.context.total_request_count = count
+        engine._round_done = True
+        CoresidentDynamicInferenceEngine._exchange_prefill(engine, evicted=0)
+    assert [r.level for r in sent] == [0, 2, 0]
+    assert all(not r.prompts and not r.tokens for r in sent)
+    assert sent[0] is sent[2]
+
+
 def test_rejects_unsupported_configurations():
     pgs = types.SimpleNamespace(**{name: _Group(1) for name in ("tp", "ep", "pp", "expt_tp")})
     supported = types.SimpleNamespace(
