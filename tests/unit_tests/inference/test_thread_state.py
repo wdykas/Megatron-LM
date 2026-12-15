@@ -252,3 +252,38 @@ def test_moe_row_bound_is_thread_scoped():
     assert InferenceMode.moe_row_bound() is None
     reset_thread_state("decode")
     reset_thread_state("prefill")
+
+
+def test_nvls_dispatch_and_combine_use_the_active_row_bound(monkeypatch):
+    """A prefill wave and decode step can have different buffer capacities."""
+    from megatron.core.transformer.moe import token_dispatcher_inference as dispatch
+
+    seen = []
+
+    def collective(*args, per_rank_max_tokens, **kwargs):
+        seen.append(per_rank_max_tokens)
+
+    monkeypatch.setattr(dispatch, "multimem_all_gatherv_3tensor", collective)
+    monkeypatch.setattr(dispatch, "multimem_reduce_scatter_v", collective)
+    cls = NVLSAllGatherVDispatcher
+    dispatcher = object.__new__(cls)
+    dispatcher.tp_size, dispatcher.ep_size = 1, 2
+    dispatcher._local_tokens = 1
+    dispatcher._runs_metadata_sync = False
+    dispatcher.uses_ordered_combine = lambda: False
+    state = object()
+    try:
+        with thread_state_scope(state):
+            cls._per_rank_worst_case_token_count = 8
+            cls._step_metadata = torch.zeros(3, dtype=torch.int32)
+            cls._symm_agv_hidden = dict(tensor=torch.empty(16, 4), handle=None)
+            cls._symm_agv_routing = dict(tensor=torch.empty(16, 2, dtype=torch.int32), handle=None)
+            cls._symm_agv_probs = dict(tensor=torch.empty(16, 2), handle=None)
+            cls._symm_rsv = dict(tensor=torch.empty(16, 4), handle=None)
+            dispatcher.routing_map = torch.zeros(1, 2, dtype=torch.int32)
+            hidden, _ = dispatcher.token_dispatch(torch.zeros(1, 4), torch.zeros(1, 2))
+            assert hidden.shape == (16, 4)
+            dispatcher.token_combine(hidden)
+            assert seen == [8, 8]
+    finally:
+        reset_thread_state(state)
