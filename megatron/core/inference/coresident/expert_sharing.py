@@ -12,20 +12,20 @@ pair's experts into one larger stack. Prefill then runs two EP4 groups, {0, 2, 4
 {1, 3, 5, 7}, and each GPU computes its pair's experts.
 
 Each grouped-expert module's weight stacks are gathered over the block into one superset
-stack per GPU, and the prefill copy of the module computes with it. The decode module's
-stacks and per-expert weights become views of this GPU's rows of the superset. Expert
-weights take `R` times the memory of decode alone. Dense weights are stored once.
-
-A refit writes each GPU's decode experts, which are its own rows of the superset. The other
-rows hold the block peers' experts and are gathered again before prefill resumes
-(`gather_experts`).
+stack per GPU. BF16 decode stacks become views of the local rows, for R times the
+decode-only memory. FlashInfer routed MXFP8 keeps its decode stacks because the refit
+callbacks capture their storage, for R + 1 times the decode-only expert memory. Dense
+weights are stored once. A refit updates the decode weights and gathers all the prefill
+rows again before the worker resumes.
 """
 
+from dataclasses import replace
 from typing import Dict, List, Tuple
 
 import torch
 import torch.distributed as dist
 
+from megatron.core.inference.moe.flashinfer_mxfp8 import FlashInferRoutedMXFP8Weight
 from megatron.core.transformer.moe.experts import InferenceGroupedMLP
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.utils import get_pg_rank, get_pg_size
@@ -86,23 +86,34 @@ def _grouped_experts(model) -> List[InferenceGroupedMLP]:
 
 
 def check_shareable(module: InferenceGroupedMLP) -> None:
-    """Raise unless `module` keeps its expert weights as the BF16 stacks `share_experts` shares.
-
-    MXFP8 and NVFP4 weights are stored in places it would not gather.
-    """
-    if module._uses_mxfp8_weights or module._nvfp4_weights is not None:
+    """Check both projections before modifying any of the module's weights."""
+    if module._nvfp4_weights is not None or (
+        module._uses_mxfp8_weights
+        and not all(
+            isinstance(getattr(module, name, None), FlashInferRoutedMXFP8Weight)
+            for name in ("_fc1_weight", "_fc2_weight")
+        )
+    ):
         raise ValueError(
-            "A co-resident prefill expert-parallel size below the model's shares BF16 expert "
-            "stacks; MXFP8 and NVFP4 expert weights are not built yet"
+            "Expert stacks for this format are not built yet. Smaller prefill EP supports "
+            "BF16 or FlashInfer routed MXFP8 weights."
         )
 
 
+def _parts(stack):
+    """Only the packed tensors hold live weights after FlashInfer installs writeback."""
+    if isinstance(stack, FlashInferRoutedMXFP8Weight):
+        return (stack.data, stack.scale)
+    return (stack,)
+
+
 def expert_stacks(model) -> List[torch.Tensor]:
-    """Return the weight stacks of `model`'s grouped-expert modules, two per module in order."""
+    """Return the live tensors in projection order, with each packed weight before its scales."""
     return [
-        getattr(module, stack_name)
+        part
         for module in _grouped_experts(model)
         for _, stack_name in module._EXPERT_WEIGHT_GROUPS
+        for part in _parts(getattr(module, stack_name))
     ]
 
 
@@ -119,9 +130,9 @@ def _bind_stack(module: InferenceGroupedMLP, linear_name: str, stack_name: str, 
 def share_experts(model, block: dist.ProcessGroup) -> List[torch.Tensor]:
     """Gather the expert weight stacks of `model` over `block` into superset stacks.
 
-    Each superset is in `block` rank order. The module's own stack and per-expert weights
-    become views of this rank's rows, which frees their old memory. Returns the superset
-    stacks, two per module in module order. Collective over `block`.
+    Each superset is in block rank order. BF16 weights become views of local rows.
+    Keep the packed decode weights at their original addresses because the per-expert
+    writeback callbacks capture views into them. Gather both data and scales for prefill.
     """
     modules = _grouped_experts(model)
     for module in modules:
@@ -132,6 +143,16 @@ def share_experts(model, block: dist.ProcessGroup) -> List[torch.Tensor]:
     for module in modules:
         for linear_name, stack_name in module._EXPERT_WEIGHT_GROUPS:
             stack = getattr(module, stack_name)
+            if isinstance(stack, FlashInferRoutedMXFP8Weight):
+                for part in _parts(stack):
+                    shape = (replicas * part.shape[0], *part.shape[1:])
+                    superset = part.new_empty(shape)
+                    # Preserve the exact FP8 bit patterns, including the swizzled scales.
+                    dist.all_gather_into_tensor(
+                        superset.view(torch.uint8), part.view(torch.uint8), group=block
+                    )
+                    stacks.append(superset)
+                continue
             count = stack.shape[0]
             superset = stack.new_empty((replicas * count, *stack.shape[1:]))
             rows = superset.narrow(0, position * count, count)
@@ -152,20 +173,17 @@ def unshare_experts(model) -> None:
     """
     for module in _grouped_experts(model):
         for linear_name, stack_name in module._EXPERT_WEIGHT_GROUPS:
-            _bind_stack(module, linear_name, stack_name, getattr(module, stack_name).clone())
+            stack = getattr(module, stack_name)
+            if not isinstance(stack, FlashInferRoutedMXFP8Weight):
+                _bind_stack(module, linear_name, stack_name, stack.clone())
 
 
 @torch.no_grad()
-def gather_experts(stacks: List[torch.Tensor], block: dist.ProcessGroup) -> None:
-    """Gather the block peers' rows of `stacks` again, after a refit wrote each rank's rows.
-
-    `stacks` are the supersets from `share_experts`. Collective over `block`.
-    """
-    replicas, position = block.size(), block.rank()
-    for superset in stacks:
-        count = superset.shape[0] // replicas
+def gather_experts(stacks: List[torch.Tensor], block: dist.ProcessGroup, model) -> None:
+    """Refresh the prefill supersets from each rank's live decode weights after refit."""
+    for superset, local in zip(stacks, expert_stacks(model), strict=True):
         dist.all_gather_into_tensor(
-            superset, superset.narrow(0, position * count, count), group=block
+            superset.view(torch.uint8), local.view(torch.uint8), group=block
         )
 
 
@@ -176,12 +194,20 @@ def widen_experts(model, stacks: List[torch.Tensor], pg_collection) -> None:
     `share_experts` on the model it copies, and hold this rank's experts in
     `pg_collection.ep`.
     """
-    modules = _grouped_experts(model)
-    assert len(stacks) == 2 * len(modules), "the copy's experts differ from the shared ones"
-    for module, (fc1, fc2) in zip(modules, zip(stacks[::2], stacks[1::2])):
-        for (_, stack_name), stack in zip(module._EXPERT_WEIGHT_GROUPS, (fc1, fc2)):
+    parts = iter(stacks)
+    for module in _grouped_experts(model):
+        for _, stack_name in module._EXPERT_WEIGHT_GROUPS:
+            current = getattr(module, stack_name)
+            data = next(parts)
+            if isinstance(current, FlashInferRoutedMXFP8Weight):
+                stack = replace(current, data=data, scale=next(parts))
+            else:
+                stack = data
             setattr(module, stack_name, stack)
-        module.num_local_experts = fc1.shape[0]
+        module.num_local_experts = data.shape[0]
+        if module._uses_mxfp8_weights:
+            module._build_flashinfer_clamp_limit(data.device)
+    assert next(parts, None) is None, "the copy's experts differ from the shared ones"
     ep_size, ep_rank = get_pg_size(pg_collection.ep), get_pg_rank(pg_collection.ep)
     for layer in model.modules():
         if not isinstance(layer, MoELayer):

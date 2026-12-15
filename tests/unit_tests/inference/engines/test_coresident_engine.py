@@ -747,7 +747,7 @@ def test_rejects_unsupported_configurations():
     with pytest.raises(ValueError, match="MoE model"):
         dense_model = types.SimpleNamespace(**{**vars(supported), "num_moe_experts": None})
         check_supported(dense_model, config, decode_ep4, 2)
-    # Only BF16 expert weights can be shared.
+    # Reject unpacked MXFP8 and NVFP4 weights.
     for formats in (dict(_uses_mxfp8_weights=True), dict(_nvfp4_weights=object())):
         module = types.SimpleNamespace(
             **{"_uses_mxfp8_weights": False, "_nvfp4_weights": None, **formats}
@@ -777,6 +777,55 @@ def test_expert_sharing_checks_every_layer_before_sharing(monkeypatch):
     with pytest.raises(ValueError, match="not built yet"):
         expert_sharing.share_experts(model=None, block=_Group(2))
     assert supported._fc1_weight is stack
+
+
+def test_routed_mxfp8_prefill_gathers_data_and_scales_after_refit(monkeypatch):
+    """Keep decode writeback addresses stable and gather both projections in rank order."""
+    from megatron.core.inference.moe.flashinfer_mxfp8 import FlashInferRoutedMXFP8Weight
+
+    def packed(value):
+        return FlashInferRoutedMXFP8Weight(
+            torch.full((2, 128, 128), value, dtype=torch.uint8).view(torch.float8_e4m3fn),
+            torch.full((2, 512), value + 1, dtype=torch.uint8),
+            128,
+            128,
+            128,
+            128,
+        )
+
+    def gather(dst, src, group):
+        assert group.size() == 2 and src.dtype == torch.uint8
+        dst[:2].copy_(src)
+        dst[2:].copy_(src + 10)
+
+    decode = types.SimpleNamespace(
+        _EXPERT_WEIGHT_GROUPS=(("linear_fc1", "_fc1_weight"), ("linear_fc2", "_fc2_weight")),
+        _fc1_weight=packed(1),
+        _fc2_weight=packed(3),
+        _uses_mxfp8_weights=True,
+        _nvfp4_weights=None,
+        build_inference_weights=lambda: None,
+        _build_flashinfer_clamp_limit=lambda device: None,
+    )
+    prefill = types.SimpleNamespace(**vars(decode), modules=lambda: [])
+    group = types.SimpleNamespace(size=lambda: 2, rank=lambda: 0)
+    monkeypatch.setattr(expert_sharing, "_grouped_experts", lambda m: [m])
+    monkeypatch.setattr(dist, "all_gather_into_tensor", gather)
+    original = expert_sharing.expert_stacks(decode)
+    stacks = expert_sharing.share_experts(decode, group)
+    expert_sharing.widen_experts(prefill, stacks, types.SimpleNamespace(ep=None))
+    assert prefill.num_local_experts == 4
+    for step in (0, 1):
+        for i, tensor in enumerate(expert_sharing.expert_stacks(prefill)):
+            assert tensor is stacks[i]
+            assert (tensor.view(torch.uint8)[:2] == i + 1 + step).all()
+            assert (tensor.view(torch.uint8)[2:] == i + 11 + step).all()
+        if not step:
+            for tensor in original:
+                tensor.view(torch.uint8).add_(1)
+            expert_sharing.gather_experts(stacks, group, decode)
+    expert_sharing.unshare_experts(decode)
+    assert all(a is b for a, b in zip(original, expert_sharing.expert_stacks(decode)))
 
 
 def test_widen_experts_rejects_experts_that_were_not_shared():

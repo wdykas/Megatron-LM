@@ -475,7 +475,7 @@ class PrefillWorker:
             self._expert_views = _storage_key(expert_stacks(self.decode_model))
             logger.info(
                 "co-resident prefill: expert-parallel size %d, %.2f GB of expert weights per "
-                "GPU (%d times decode's), shared with decode",
+                "GPU (%d times decode's)",
                 self._config.pg_collection.ep.size(),
                 sum(stack.nbytes for stack in self._expert_stacks) / 2**30,
                 self._expert_block.size(),
@@ -505,7 +505,7 @@ class PrefillWorker:
                     "A refit rebound the expert weight stacks shared with co-resident prefill "
                     "at a smaller expert-parallel size; refit them in place"
                 )
-            gather_experts(self._expert_stacks, self._expert_block)
+            gather_experts(self._expert_stacks, self._expert_block, self.decode_model)
         if _storage_key(_shared_tensors(self.decode_model)) == self._shared:
             return
         self.release()
