@@ -168,8 +168,8 @@ def share_experts(model, block: dist.ProcessGroup) -> List[torch.Tensor]:
 def unshare_experts(model) -> None:
     """Give `model`'s grouped-expert modules their own stacks again.
 
-    Each new stack is a copy of the module's rows of the supersets from `share_experts`.
-    After this the supersets can be freed.
+    Copy BF16 views out of the prefill supersets so those supersets can be freed.
+    Packed MXFP8 decode stacks already have independent storage.
     """
     for module in _grouped_experts(model):
         for linear_name, stack_name in module._EXPERT_WEIGHT_GROUPS:

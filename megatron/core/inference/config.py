@@ -524,8 +524,9 @@ class CoresidentConfig:
     prefill_expert_parallel_size: Optional[int] = None
     """Expert-parallel size for prefill. It must divide the model's (decode's)
     expert-parallel size. With a smaller size, each GPU's prefill computes a superset of
-    that GPU's decode experts. Decode's expert weights are views into prefill's, so they
-    are stored once. None uses the model's expert-parallel size."""
+    that GPU's decode experts. BF16 decode weights are views into the prefill weights.
+    FlashInfer routed MXFP8 keeps separate packed decode weights and scales for refits.
+    None uses the model's expert-parallel size."""
 
 
 @dataclass
