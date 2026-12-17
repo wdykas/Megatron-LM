@@ -125,7 +125,7 @@ MTP2 reduced median TPOT by 35–47% on Green and 38–51% on NIXL. Median TTFT 
 
 ## Current issues
 
-**The first question is why a long prefill on one lane slows down the other seven.** In the earlier EP32 test at 64 agents, the average Green decode round went from 4.64 ms outside prefill to 5.36 ms during prefill (+15.5%). In 52 quiet intervals matched on decode shape, activity and similar cache pressure, the median paired difference from NIXL was under 0.03 ms. That points to interference during overlap. The match is observational.
+**How far does interference spread across EP32?** At 64 agents, median time per streamed response chunk was 4.64 ms across 109 calls with no estimated prefill in their EP group and 5.36 ms across 2,047 calls with estimated prefill only on peer lanes (+15.5%). These frontend measurements include scheduling and delivery. A separate analysis pooled 52 quiet GPU intervals matched on decode shape, activity and similar cache pressure. The median paired difference was 0.029 ms in Green’s favor.
 
 | What we see | What remains uncertain |
 |---|---|
