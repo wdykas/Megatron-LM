@@ -2,7 +2,7 @@
 
 Both Green and NIXL run the shortcut MoE router on the expert stream. Green has twice as many decode replicas on the same 64 GPUs. That helps when enough requests are generating at once. **We have yet to show a consistent end-to-end Green win on live SWE-bench Verified.** Two effects matter. Local prefill delays the decoder on the same GPU and the wait spreads across EP32. Separately, time spent in sandbox tools changes the number of requests that reach the GPUs.
 
-[Router comparison](#does-moving-the-router-help) · [Current issues](#current-issues) · [Future directions](#future-directions)
+[Latest results](#matched-native-mtp-replay) · [Router comparison](#does-moving-the-router-help) · [Current issues](#current-issues) · [Future directions](#future-directions)
 
 ## What runs on each stream
 
@@ -18,7 +18,7 @@ In [ShortcutMoEBlock._forward_inference_overlap](../megatron/core/models/hybrid/
 | Mean step gap | 4.901 ms | 4.661 ms | −4.91% |
 | Mean of episode p90 step gaps | 5.586 ms | 5.371 ms | −3.86% |
 | Prefill service | 37.180 ms | 37.174 ms | −0.02% |
-| Prefill release to handoff | 41.653 ms | 41.994 ms | +0.82% |
+| Prefill planning through collection | 41.653 ms | 41.994 ms | +0.82% |
 
 Both variants used 12 measured episodes of 3,716 output tokens each. All 288 prefill waves per variant passed the matching checks, including generated token IDs, log probabilities and decode offsets. The expert-stream variant reduced decode span in all 12 pairs. Mean prefill service was nearly unchanged. With both lanes prefilling at once, service took 2.03% longer.
 
@@ -26,9 +26,50 @@ Keep the expert-stream router for the next comparison. This was a synthetic test
 
 [EP32 with MTP2](#live-ep32-with-mtp2) · [EP8 with MTP off](#green-vs-nixl-with-mtp-off) · [MTP effect on each system](#with-and-without-mtp)
 
+## Matched native MTP replay
+
+**17 December 2026.** Both systems used native MTP prefill graph replay on the same 64 GB200 GPUs. This experiment used TP4, EP32 in both phases, greedy MTP2, FlashInfer MXFP8 grouped experts and BF16 combine. NIXL ran first on a 32/32 split. Green shared all 64 GPUs and used gather and broadcast for the prefill scheduling vote. These are experimental builds. The shared source branch does not include every optimization under test.
+
+The **32-agent** run was the only load that passed the paired checks. Green generated **1.82% fewer tokens/s**. Median and p90 TTFT improved 7.53% and 10.54%, while median and p90 TPOT worsened 3.57% and 4.07%. All 36 ranks in the nine Green TP groups that received prompts in this window replayed the native graph. The remaining groups still joined expert collectives.
+
+| Agents | System | Raw tokens/s | Median TTFT (ms) | p90 TTFT (ms) | Median TPOT (ms) | p90 TPOT (ms) |
+|---:|---|---:|---:|---:|---:|---:|
+| 32 | Green | 4,427 | 88.36 | 134.77 | 1.924 | 2.178 |
+| 32 | NIXL | 4,509 | 95.56 | 150.64 | 1.858 | 2.093 |
+
+**64 agents, diagnostic only.** Green failed the original sandbox cleanup check after all 5,789 calls completed. A separate read-only check found no survivors. The run remains excluded from rankings. Green had 15.01 calls generating on average versus 15.73 for NIXL. Commands consumed 1,886 versus 1,542 ms per model request started. Both the generated responses and the tool workloads varied. We kept the full 150-second scoring window.
+
+| Agents | System | Raw tokens/s | Median TTFT (ms) | p90 TTFT (ms) | Median TPOT (ms) | p90 TPOT (ms) |
+|---:|---|---:|---:|---:|---:|---:|
+| 64 | Green, excluded | 8,021 | 96.36 | 155.19 | 1.984 | 2.275 |
+| 64 | NIXL | 8,164 | 105.45 | 182.81 | 2.007 | 2.287 |
+
+### NIXL throughput targets
+
+Green stopped after 64 agents. NIXL completed all six loads. The latest NIXL rates are below the historical best at each load. The older runs used different software and live trajectories. They remain throughput targets. Use the same-run measurements above to compare architectures.
+
+| Agents | Latest EP32/32 | Best with EP32 decode (prefill/decode EP) | Best EP8/8 |
+|---:|---:|---:|---:|
+| 32 | 4,509 | 5,622 (8/32) | 6,285 |
+| 64 | 8,164 | 9,810 (8/32) | 10,740 |
+| 100 | 12,341 | 14,865 (8/32) | 16,180 |
+| 150 | 15,355 | 18,593 (32/32) | 20,387 |
+| 200 | 19,723 | 22,942 (32/32) | 26,216 |
+| 250 | 22,722 | 27,875 (8/32) | 29,803 |
+
+[Raw rates and all four latency metrics](green-context-native-replay.csv) include the latencies from each historical peak-throughput run.
+
+### What the timing tests showed
+
+In an eight-GPU TP4 EP8 test, reusing each rank's local hidden rows for eligible single prompts reduced mean time from prefill planning through result collection from 42.02 to 37.62 ms (−10.47%). That interval includes the forward pass and MTP work. The KV cache stays on the same GPUs. The injected prompts requested a single output token while long decodes ran alongside them. All 44,592 timed output token IDs matched. Full decode time changed by −0.27% and p90 decode step time by +0.35%. Live EP32 impact remains unverified.
+
+A separate eight-GPU Nsight Systems test showed slower decode steps at both ends of prefill. Relative to nearby quiet steps, the two profiled ranks took about 1.0–1.1 ms longer at entry and 1.3 ms longer at completion. About 0.75–0.86 ms of the excess occurred between GPU operations while the next launch had yet to be submitted, outside measured CUDA API calls. These intervals can include Python work and waiting for peers. The trace does not establish a single cause.
+
+Giving prefill the entire GPU cut planning through collection time by 18.01% but worsened p90 decode step time by 9.79%. Reusing idle prefill setup changed full decode time by only −0.15%. Neither experiment warrants changing the default.
+
 ## Live EP32 with MTP2
 
-Hybrid MoE inference on 64 GB200s, TP4, EP32 for both phases, greedy MTP2, FlashInfer MXFP8 grouped experts, BF16 combine. Green shares 64 GPUs. NIXL splits 32 for prefill and 32 for decode. We ran NIXL first with the original prefill path, then Green with experimental MTP prefill graph replay. This is a development snapshot. The graph optimization was asymmetric, so this run alone cannot establish an architecture advantage.
+**Earlier asymmetric experiment.** Hybrid MoE inference on 64 GB200s, TP4, EP32 for both phases, greedy MTP2, FlashInfer MXFP8 grouped experts, BF16 combine. Green shares 64 GPUs. NIXL splits 32 for prefill and 32 for decode. We ran NIXL first with the original prefill path, then Green with experimental MTP prefill graph replay. This is a development snapshot. The graph optimization was asymmetric, so this run alone cannot establish an architecture advantage.
 
 Rates are raw generated tokens per second over seconds 75–225. Latency columns show Green relative to NIXL. Negative latency changes favor Green. [Full measurements](green-context-measurements.csv) include p50 and p90 in milliseconds.
 
@@ -80,7 +121,7 @@ MTP2 reduced median TPOT by 35–47% on Green and 38–51% on NIXL. Median TTFT 
 - **Slow arrivals.** A 1,531-token prefill added 13.1 µs to the local main path per sampled SSM layer across 72 waves on eight GPUs. The SSM stage added 3.25 µs, shared expert and surrounding work 3.27 µs, gather and scatter 3.11 µs together and projections 2.90 µs together. A separate three-layer trace showed a peer spending about 23 µs longer in dispatch, with only 0.64 µs extra in expert compute. These times overlap. The measurements support targeting local contention before replacing expert collectives.
 - **Idle decoders.** In an eight-GPU test one lane decoded while the other's prefill ran. Skipping idle local base work while retaining all 28 expert exchanges cut full decode span 1.66% and p99 step gap 9.07%. An alternating test matched 32 replies and 608 tokens. At EP32, 58/58 sampled groups at 32 agents and 0/45 at 200 were eligible in an earlier live run. Check the benefit under real EP32 demand.
 - **Paired cached prompts.** Two cached prompts finishing together can require five MTP graph segments. Warming the missing layout saved about 8 ms per such wave on eight GPUs without concurrent decode. It applies to both systems. At 150 agents only about 10% of waves looked eligible in this trial.
-- **Next live control.** Enable the same replay optimization on both systems, reverse the order across repeats and retain the fastest validated disaggregated baseline. Report raw throughput, p50/p90 TTFT and TPOT, active generation, output lengths and tool time together.
+- **Next live control.** Repeat the matched replay test at 64 and 100 agents, reverse the order across repeats and retain the fastest validated disaggregated baseline. Report raw throughput, p50/p90 TTFT and TPOT, active generation, output lengths and tool time together.
 
 ## Current issues
 
@@ -89,7 +130,7 @@ MTP2 reduced median TPOT by 35–47% on Green and 38–51% on NIXL. Median TTFT 
 | What we see | What remains uncertain |
 |---|---|
 | A prompt on one TP4 lane delays local decode work. Other lanes spend longer in the next expert exchange. | How much comes from bandwidth, execution-unit contention or synchronization at EP32? Device timings on two EP8 layers cannot separate those causes. |
-| Green has more decode replicas but often fewer requests actively generating. At 100 agents in the latest run, the difference was about ten simultaneous generations. | How much of the raw rate gap persists when both systems receive the same requests at the same times? |
+| Green has more decode replicas but often fewer requests actively generating. At 100 agents in the earlier asymmetric run, the difference was about ten simultaneous generations. | How much of the raw rate gap persists when both systems receive the same requests at the same times? |
 | At low load, idle decode lanes still run local model work. At high load most lanes are busy. | Can a cheaper idle path help low-load TPOT without slowing the first request after an idle period? |
 | MTP2 improves generation speed but increases median TTFT in both EP8 layouts. | How much comes from prompt processing, draft initialization and waiting for synchronized peers? The matched MTP comparison does not cover EP32. |
 
@@ -97,7 +138,7 @@ MTP2 reduced median TPOT by 35–47% on Green and 38–51% on NIXL. Median TTFT 
 
 In priority order, with one change per comparison.
 
-1. **Establish the EP32 baseline with equal software.** Run native MTP prefill graph replay on both sides. Alternate which system goes first. Pair this with fixed-arrival replay using identical prompt lengths, cached prefixes and generation budgets. Keep the unadjusted live rates. If the rate gap changes sign with run order, repeat before attributing it to Green.
+1. **Establish the EP32 baseline with equal software.** Repeat native MTP prefill graph replay on both sides at 64 and 100 agents. Alternate which system goes first. Pair this with fixed-arrival replay using identical prompt lengths, cached prefixes and generation budgets. Keep the unadjusted live rates. If the rate gap changes sign with run order, repeat before attributing it to Green.
 2. **Reduce local decode interference before the next expert exchange.** Start in [the shortcut block](../megatron/core/models/hybrid/shortcut_block.py) and [SSM inference](../megatron/core/ssm/ssm_inference.py). Time the local SSM update, output projection, TP scatter and shared expert during the same prefill. Repeat the isolated router comparison at EP32 with every downstream operation fixed. Require a shorter full decode round and lower p90 TPOT, since a smaller dispatch interval alone can mean the wait moved.
 3. **Skip local work on idle lanes at 32–100 agents.** In [the dummy base forward](../megatron/core/inference/text_generation_controllers/text_generation_controller.py), keep every metadata exchange, routed expert and combine in order. An initial MTP-only shortcut on eight GPUs preserved 32 alternating replies and 608 tokens. Check transitions back to active decode, KV offsets and MTP acceptance at EP32. Measure idle graph use per lane and time to first token after idle. Reject the shortcut if it delays returning requests.
 4. **Protect remote decoders when prefill is narrower than decode.** In [the scheduler](../megatron/core/inference/coresident/sm_scheduler.py), use recent [EP activity](../megatron/core/inference/engines/dynamic/loop.py) to avoid giving prefill the entire device while remote EP32 peers are decoding. Treat cached activity only as a scheduling hint. It cannot decide whether to skip a collective. Compare EP8 prefill with EP32 decode against EP32 for both phases.
