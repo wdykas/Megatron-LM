@@ -430,6 +430,7 @@ class PrefillWorker:
         self.model = None
         self._shared = ()
         self.executor = None
+        self._sampling_rng = None
         self._thread = None
 
         # With a smaller expert-parallel size, the GPUs whose decode experts make up one
@@ -558,6 +559,7 @@ class PrefillWorker:
         """Free the executor, the model copy and the worker's process groups, and hand its
         green contexts back for reuse. The thread must have stopped."""
         self.release()
+        self._sampling_rng = None
         # The thread state's buffers, such as symmetric memory, were set up over these groups.
         reset_thread_state(PREFILL_THREAD_STATE)
         for group in (*self._groups, self._lockstep):
@@ -590,6 +592,19 @@ class PrefillWorker:
             # engine raises the error at its next step.
             logger.exception("The co-resident prefill thread failed")
             answers.put(PrefillFailure(error))
+
+    def _init_sampling_rng(self, controller) -> None:
+        """Give prefill its own sampling stream, preserving progress across executor rebuilds."""
+        rng = getattr(controller, "sampling_rng", None)
+        if rng is None:
+            return
+        # The two controllers start with the same model seed and DP rank. Separate
+        # their draws without changing the generator held by the sampling backend.
+        if self._sampling_rng is None:
+            rng.manual_seed(rng.initial_seed() ^ (1 << 31))
+        else:
+            rng.set_state(self._sampling_rng.get_state())
+        self._sampling_rng = rng
 
     def _build_executor(self, engine_context) -> PrefillExecutor:
         """Build the executor's engine over `engine_context`'s memory and capture its graphs.
@@ -646,4 +661,6 @@ class PrefillWorker:
             [level.sm_count for level in levels],
             executor.max_wave_tokens,
         )
+        # Warmup must not advance the serving sequence. A retained executor keeps its RNG.
+        self._init_sampling_rng(engine.controller)
         return executor
