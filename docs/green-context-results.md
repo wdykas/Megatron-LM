@@ -28,9 +28,31 @@ Keep the expert-stream router for the next comparison. This was a synthetic test
 
 ## Matched native MTP replay
 
+### Paired checks at 64 and 100 agents
+
+Each pair used one allocation of 64 GB200 GPUs for both systems, with a separate 150-second scoring window per load. Green shared all GPUs. NIXL split them evenly between prefill and decode. Both used TP4, EP32 in both phases, greedy MTP2, native replay, MXFP8 grouped experts and BF16 combine. Live agent responses and tool calls vary between runs. Each comparison below uses the NIXL run from the same allocation.
+
+**Green first**
+
+| Agents | System | Raw tokens/s | Median TTFT (ms) | p90 TTFT (ms) | Median TPOT (ms) | p90 TPOT (ms) |
+|---:|---|---:|---:|---:|---:|---:|
+| 64 | Green | 8,367 | 103.50 | 162.57 | 1.997 | 2.291 |
+| 64 | NIXL | 9,065 | 110.39 | 178.38 | 2.027 | 2.295 |
+| 100 | Green | 12,248 | 114.26 | 176.70 | 2.144 | 2.464 |
+| 100 | NIXL | 13,084 | 119.45 | 199.43 | 2.215 | 2.568 |
+
+| Agents | Green tokens/s change | TTFT median / p90 change | TPOT median / p90 change | Mean requests generating, Green / NIXL | Tool ms per request started, Green / NIXL |
+|---:|---:|---:|---:|---:|---:|
+| 64 | -7.69% | -6.24% / -8.87% | -1.49% / -0.19% | 15.82 / 17.70 | 1,590 / 1,291 |
+| 100 | -6.39% | -4.35% / -11.40% | -3.21% / -4.05% | 24.88 / 27.92 | 1,481 / 1,345 |
+
+Green lost raw throughput at both loads despite lower latency across all four measurements. The p90 TPOT difference at 64 agents was only 0.004 ms. Fewer requests were generating at once on Green. At 64 agents, an average of 22.1 Green agents and 16.1 NIXL agents were in tool calls lasting over three seconds. At 100 agents those counts were 32.9 and 27.5. The time breakdown describes this pair. It cannot isolate a server effect from changing agent trajectories or tool latency. The raw rates include the full scoring window.
+
+### Initial six-load sweep
+
 **17 December 2026.** Both systems used native MTP prefill graph replay on the same 64 GB200 GPUs. This experiment used TP4, EP32 in both phases, greedy MTP2, FlashInfer MXFP8 grouped experts and BF16 combine. NIXL ran first on a 32/32 split. Green shared all 64 GPUs and used gather and broadcast for the prefill scheduling vote. These are experimental builds. The shared source branch does not include every optimization under test.
 
-The **32-agent** run was the only load that passed the paired checks. Green generated **1.82% fewer tokens/s**. Median and p90 TTFT improved 7.53% and 10.54%, while median and p90 TPOT worsened 3.57% and 4.07%. All 36 ranks in the nine Green TP groups that received prompts in this window replayed the native graph. The remaining groups still joined expert collectives.
+Only **32 agents** passed both arms in this initial sweep. Green generated **1.82% fewer tokens/s**. Median and p90 TTFT improved 7.53% and 10.54%, while median and p90 TPOT worsened 3.57% and 4.07%. All 36 ranks in the nine Green TP groups that received prompts in this window replayed the native graph. The remaining groups still joined expert collectives.
 
 | Agents | System | Raw tokens/s | Median TTFT (ms) | p90 TTFT (ms) | Median TPOT (ms) | p90 TPOT (ms) |
 |---:|---|---:|---:|---:|---:|---:|
@@ -46,9 +68,9 @@ The **32-agent** run was the only load that passed the paired checks. Green gene
 
 ### NIXL throughput targets
 
-Green stopped after 64 agents. NIXL completed all six loads. The latest NIXL rates are below the historical best at each load. The older runs used different software and live trajectories. They remain throughput targets. Use the same-run measurements above to compare architectures.
+Green stopped after 64 agents. NIXL completed all six loads. These NIXL rates are below the historical best at each load. The older runs used different software and live trajectories. They remain throughput targets. Use the same-run measurements above to compare architectures.
 
-| Agents | Latest EP32/32 | Best with EP32 decode (prefill/decode EP) | Best EP8/8 |
+| Agents | Initial EP32/32 | Best with EP32 decode (prefill/decode EP) | Best EP8/8 |
 |---:|---:|---:|---:|
 | 32 | 4,509 | 5,622 (8/32) | 6,285 |
 | 64 | 8,164 | 9,810 (8/32) | 10,740 |
