@@ -1,0 +1,52 @@
+# Green contexts and the shortcut MoE router
+
+Both Green and NIXL run the shortcut MoE router on the expert stream. Green has twice as many decode replicas on the same 64 GPUs. That helps when enough requests are generating at once. **We have yet to show a consistent end-to-end Green win on live SWE-bench Verified.** Two effects matter. Local prefill delays the decoder on the same GPU and the wait spreads across EP32. Separately, time spent in sandbox tools changes the number of requests that reach the GPUs.
+
+## What runs on each stream
+
+In [ShortcutMoEBlock._forward_inference_overlap](../megatron/core/models/hybrid/shortcut_block.py), the main stream makes the shortcut input ready and records an event. The expert stream waits on it, then runs router preprocessing, dispatch, grouped experts and combine. The main stream runs the mixer and shared expert before joining the expert stream. Co-resident prefill uses a side stream within the worker's current SM partition. Decode and disaggregated workers use their expert partition. No GPUs are set aside for experts alone.
+
+The measured live runs all used `--inference-shortcut-moe-overlap`. They cannot isolate the router move. To isolate the effect, compare router preprocessing on the main stream with preprocessing on the expert stream. Dispatch, experts and combine stay on the side stream in both variants. Turning off overlap entirely would also change those operations.
+
+## Live EP32 with MTP2
+
+Hybrid MoE inference on 64 GB200s, TP4, EP32 for both phases, greedy MTP2, FlashInfer MXFP8 grouped experts, BF16 combine. Green shares 64 GPUs. NIXL splits 32 for prefill and 32 for decode. We ran NIXL first with the original prefill path, then Green with experimental MTP prefill graph replay. This is a development snapshot. The graph optimization was asymmetric, so this run alone cannot establish an architecture advantage.
+
+Rates are raw generated tokens per second over seconds 75–225. Latency columns show Green relative to NIXL. Negative latency changes favor Green. [Full measurements](green-context-measurements.csv) include p50 and p90 in milliseconds.
+
+| Agents | Green | NIXL | Rate gap | TTFT p50 / p90 | TPOT p50 / p90 |
+|---|---:|---:|---:|---:|---:|
+| 32 | 5,466 | 5,447 | +0.4% | −11.7% / −19.0% | +1.1% / +2.7% |
+| 64 | 7,454 | 9,627 | −22.6% | −15.5% / −18.8% | −2.7% / −1.4% |
+| 100 | 10,813 | 14,356 | −24.7% | −23.2% / −37.3% | −8.3% / −12.3% |
+| 150 | 16,429 | 18,193 | −9.7% | −13.6% / −11.3% | −25.1% / −27.0% |
+
+At 32, Green responses were 16.8% longer on average. The throughput edge is too small to rely on. At 100, Green averaged 21.8 simultaneous generations vs 31.9 on NIXL. Tool commands consumed 1,662 vs 1,097 ms of agent time per request started. Slower commands persisted on matched tasks and turns. Lower offered load can reduce latency and throughput together. We have no evidence establishing the cause of the tool slowdown. All time remains in the measured rates.
+
+A Green client failed to drain at 200. All 18,514 completed call lengths reconciled with server responses, but one phase ledger was missing. At 250 the NIXL client drain failed and Green never ran. Neither point is scored here. In a separate earlier EP32 run with the original prefill path on both sides, Green was within 1.2% on rate from 64 through 200 agents. Keep both results in view when assessing repeatability.
+
+## With and without MTP
+
+The matched historical controls use **EP8**, TP4 and the same 64-GPU Nano layout. The only recorded server argument change was adding `--num-speculative-tokens 2`. Each cell shows raw tokens/s with MTP off → MTP2. The two groups of runs (32–100 and 150–250 agents) used the same archived server code but different live trajectories. No validated EP32 MTP-off control is available.
+
+| Agents | Green off → MTP2 | Change | NIXL off → MTP2 | Change |
+|---|---:|---:|---:|---:|
+| 32 | 4,002 → 5,462 | +36.5% | 4,090 → 5,705 | +39.5% |
+| 64 | 7,686 → 10,889 | +41.7% | 7,566 → 10,740 | +41.9% |
+| 100 | 11,268 → 15,707 | +39.4% | 11,469 → 16,180 | +41.1% |
+| 150 | 15,903 → 20,064 | +26.2% | 15,347 → 20,387 | +32.8% |
+| 200 | 20,376 → 24,612 | +20.8% | 18,066 → 26,216 | +45.1% |
+| 250 | 23,839 → 28,601 | +20.0% | 23,361 → 29,803 | +27.6% |
+
+MTP2 reduced median TPOT by 35–47% on Green and 38–51% on NIXL. Median TTFT increased 29–53% and 28–88% respectively. At 100 agents, Green went from 3.91 to 2.23 ms per output token and from 112 to 151 ms to first token. This comparison does not predict the magnitude of the change at EP32.
+
+## Where time goes and what to test
+
+- **Slow arrivals.** A 1,531-token prefill added 13.1 µs to the local main path per sampled SSM layer across 72 waves on eight GPUs. The SSM stage added 3.25 µs, shared expert and surrounding work 3.27 µs, gather and scatter 3.11 µs together and projections 2.90 µs together. A separate three-layer trace showed a peer spending about 23 µs longer in dispatch, with only 0.64 µs extra in expert compute. These times overlap. The measurements support targeting local contention before replacing expert collectives.
+- **Idle decoders.** In an eight-GPU test one lane decoded while the other's prefill ran. Skipping idle local base work while retaining all 28 expert exchanges cut full decode span 1.66% and p99 step gap 9.07%. An alternating test matched 32 replies and 608 tokens. At EP32, 58/58 sampled groups at 32 agents and 0/45 at 200 were eligible in an earlier live run. Check the benefit under real EP32 demand.
+- **Paired cached prompts.** Two cached prompts finishing together can require five MTP graph segments. Warming the missing layout saved about 8 ms per such wave on eight GPUs without concurrent decode. It applies to both systems. At 150 agents only about 10% of waves looked eligible in this trial.
+- **Next live control.** Enable the same replay optimization on both systems, reverse the order across repeats and retain the fastest validated disaggregated baseline. Report raw throughput, p50/p90 TTFT and TPOT, active generation, output lengths and tool time together.
+
+## Interpretation
+
+These are experimental observations on development builds. The graph replay and idle-lane experiments described here are separate from the integration code. Live sessions include time spent executing tools. Request lengths, cache reuse and concurrent generation differ between runs. We count generated tokens in the scoring interval, including partial requests. For latency we take the median and 90th percentile of requests started in that interval. TPOT excludes the first token and single-token outputs.
