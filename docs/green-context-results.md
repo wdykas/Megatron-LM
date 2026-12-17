@@ -8,6 +8,8 @@ In [ShortcutMoEBlock._forward_inference_overlap](../megatron/core/models/hybrid/
 
 The measured live runs all used `--inference-shortcut-moe-overlap`. They cannot isolate the router move. To isolate the effect, compare router preprocessing on the main stream with preprocessing on the expert stream. Dispatch, experts and combine stay on the side stream in both variants. Turning off overlap entirely would also change those operations.
 
+[EP32 with MTP2](#live-ep32-with-mtp2) · [EP8 with MTP off](#green-vs-nixl-with-mtp-off) · [MTP effect on each system](#with-and-without-mtp)
+
 ## Live EP32 with MTP2
 
 Hybrid MoE inference on 64 GB200s, TP4, EP32 for both phases, greedy MTP2, FlashInfer MXFP8 grouped experts, BF16 combine. Green shares 64 GPUs. NIXL splits 32 for prefill and 32 for decode. We ran NIXL first with the original prefill path, then Green with experimental MTP prefill graph replay. This is a development snapshot. The graph optimization was asymmetric, so this run alone cannot establish an architecture advantage.
@@ -24,6 +26,23 @@ Rates are raw generated tokens per second over seconds 75–225. Latency columns
 At 32, Green responses were 16.8% longer on average. The throughput edge is too small to rely on. At 100, Green averaged 21.8 simultaneous generations vs 31.9 on NIXL. Tool commands consumed 1,662 vs 1,097 ms of agent time per request started. Slower commands persisted on matched tasks and turns. Lower offered load can reduce latency and throughput together. We have no evidence establishing the cause of the tool slowdown. All time remains in the measured rates.
 
 A Green client failed to drain at 200. All 18,514 completed call lengths reconciled with server responses, but one phase ledger was missing. At 250 the NIXL client drain failed and Green never ran. Neither point is scored here. In a separate earlier EP32 run with the original prefill path on both sides, Green was within 1.2% on rate from 64 through 200 agents. Keep both results in view when assessing repeatability.
+
+## Green vs NIXL with MTP off
+
+These are the historical **EP8** controls with speculative decoding disabled. Both layouts use 64 GB200 GPUs and TP4. Each latency cell shows **Green / NIXL** in milliseconds. Positive rate gaps favor Green. Lower TTFT and TPOT are better.
+
+| Agents | Green tok/s | NIXL tok/s | Rate gap | Median TTFT | p90 TTFT | Median TPOT | p90 TPOT |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 32 | 4,002 | 4,090 | −2.2% | 92.5 / 95.0 | 162.0 / 160.2 | 3.731 / 3.733 | 4.153 / 4.094 |
+| 64 | 7,686 | 7,566 | +1.6% | 104.4 / 99.2 | 215.1 / 187.5 | 3.825 / 3.817 | 4.560 / 4.256 |
+| 100 | 11,268 | 11,469 | −1.8% | 112.0 / 117.6 | 254.0 / 295.2 | 3.915 / 3.971 | 4.628 / 4.729 |
+| 150 | 15,903 | 15,347 | +3.6% | 105.7 / 100.6 | 177.9 / 158.6 | 4.006 / 4.374 | 4.386 / 4.673 |
+| 200 | 20,376 | 18,066 | +12.8% | 122.0 / 111.9 | 229.3 / 192.1 | 4.215 / 4.518 | 4.809 / 4.730 |
+| 250 | 23,839 | 23,361 | +2.0% | 147.4 / 133.3 | 335.6 / 256.7 | 4.521 / 4.641 | 5.174 / 4.900 |
+
+Green generated more tokens per second at 64, 150, 200 and 250 agents. At 200 it delivered 12.8% higher throughput and 6.7% lower median TPOT. Median TTFT increased by 10.1 ms and p90 TPOT increased by 0.079 ms. At 32 and 100 agents NIXL led on throughput. Separate live trajectories make small gaps hard to distinguish from run-to-run variation.
+
+![Throughput and median latency for Green and NIXL at EP8 with MTP off](green-context-mtp-off.png)
 
 ## With and without MTP
 
