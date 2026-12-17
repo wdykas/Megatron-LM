@@ -2,13 +2,27 @@
 
 Both Green and NIXL run the shortcut MoE router on the expert stream. Green has twice as many decode replicas on the same 64 GPUs. That helps when enough requests are generating at once. **We have yet to show a consistent end-to-end Green win on live SWE-bench Verified.** Two effects matter. Local prefill delays the decoder on the same GPU and the wait spreads across EP32. Separately, time spent in sandbox tools changes the number of requests that reach the GPUs.
 
-[Current issues](#current-issues) · [Future directions](#future-directions)
+[Router comparison](#does-moving-the-router-help) · [Current issues](#current-issues) · [Future directions](#future-directions)
 
 ## What runs on each stream
 
 In [ShortcutMoEBlock._forward_inference_overlap](../megatron/core/models/hybrid/shortcut_block.py), the main stream makes the shortcut input ready and records an event. The expert stream waits on it, then runs router preprocessing, dispatch, grouped experts and combine. The main stream runs the mixer and shared expert before joining the expert stream. Co-resident prefill uses a side stream within the worker's current SM partition. Decode and disaggregated workers use their expert partition. No GPUs are set aside for experts alone.
 
-The measured live runs all used `--inference-shortcut-moe-overlap`. They cannot isolate the router move. To isolate the effect, compare router preprocessing on the main stream with preprocessing on the expert stream. Dispatch, experts and combine stay on the side stream in both variants. Turning off overlap entirely would also change those operations.
+## Does moving the router help?
+
+**Yes for decode in this EP8 Green test.** The measured live runs all used shortcut MoE overlap. We isolated router placement separately on the same eight GB200 GPUs with TP4, EP8 and MTP2. The control ran router preprocessing on the main stream and signaled the expert stream afterward. The other variant signaled before router preprocessing. Dispatch, expert compute and combine stayed on the expert stream in both variants.
+
+| Fixed-work metric | Main-stream router | Expert-stream router | Time change |
+|---|---:|---:|---:|
+| Full decode span | 3,024.07 ms | 2,875.70 ms | −4.91% |
+| Mean step gap | 4.901 ms | 4.661 ms | −4.91% |
+| Mean of episode p90 step gaps | 5.586 ms | 5.371 ms | −3.86% |
+| Prefill service | 37.180 ms | 37.174 ms | −0.02% |
+| Prefill release to handoff | 41.653 ms | 41.994 ms | +0.82% |
+
+Both variants used 12 measured episodes of 3,716 output tokens each. All 288 prefill waves per variant passed the matching checks, including generated token IDs, log probabilities and decode offsets. The expert-stream variant reduced decode span in all 12 pairs. Mean prefill service was nearly unchanged. With both lanes prefilling at once, service took 2.03% longer.
+
+Keep the expert-stream router for the next comparison. This was a synthetic test with separate service starts in one order. Reverse the order and repeat at EP32 before extrapolating. Both architectures can use this optimization, so it does not establish a Green advantage over NIXL.
 
 [EP32 with MTP2](#live-ep32-with-mtp2) · [EP8 with MTP off](#green-vs-nixl-with-mtp-off) · [MTP effect on each system](#with-and-without-mtp)
 
@@ -84,7 +98,7 @@ MTP2 reduced median TPOT by 35–47% on Green and 38–51% on NIXL. Median TTFT 
 In priority order, with one change per comparison.
 
 1. **Establish the EP32 baseline with equal software.** Run native MTP prefill graph replay on both sides. Alternate which system goes first. Pair this with fixed-arrival replay using identical prompt lengths, cached prefixes and generation budgets. Keep the unadjusted live rates. If the rate gap changes sign with run order, repeat before attributing it to Green.
-2. **Reduce local decode interference before the next expert exchange.** Start in [the shortcut block](../megatron/core/models/hybrid/shortcut_block.py) and [SSM inference](../megatron/core/ssm/ssm_inference.py). Time the local SSM update, output projection, TP scatter and shared expert during the same prefill. Compare router placement with every downstream operation fixed. Require a shorter full decode round and lower p90 TPOT, since a smaller dispatch interval alone can mean the wait moved.
+2. **Reduce local decode interference before the next expert exchange.** Start in [the shortcut block](../megatron/core/models/hybrid/shortcut_block.py) and [SSM inference](../megatron/core/ssm/ssm_inference.py). Time the local SSM update, output projection, TP scatter and shared expert during the same prefill. Repeat the isolated router comparison at EP32 with every downstream operation fixed. Require a shorter full decode round and lower p90 TPOT, since a smaller dispatch interval alone can mean the wait moved.
 3. **Skip local work on idle lanes at 32–100 agents.** In [the dummy base forward](../megatron/core/inference/text_generation_controllers/text_generation_controller.py), keep every metadata exchange, routed expert and combine in order. An initial MTP-only shortcut on eight GPUs preserved 32 alternating replies and 608 tokens. Check transitions back to active decode, KV offsets and MTP acceptance at EP32. Measure idle graph use per lane and time to first token after idle. Reject the shortcut if it delays returning requests.
 4. **Protect remote decoders when prefill is narrower than decode.** In [the scheduler](../megatron/core/inference/coresident/sm_scheduler.py), use recent [EP activity](../megatron/core/inference/engines/dynamic/loop.py) to avoid giving prefill the entire device while remote EP32 peers are decoding. Treat cached activity only as a scheduling hint. It cannot decide whether to skip a collective. Compare EP8 prefill with EP32 decode against EP32 for both phases.
 5. **Reduce high-load prefill fallbacks on both systems.** At 150–250 agents, count actual [MTP commit](../megatron/core/inference/text_generation_controllers/mtp_controller_mixin.py) graph hits and misses by segment count. Test cached prompt pairs with and without padding. Include capture time and memory. Keep additional layouts only when they improve end-to-end latency or throughput.
