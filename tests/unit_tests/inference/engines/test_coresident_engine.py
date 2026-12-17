@@ -14,6 +14,7 @@ import sys
 import threading
 import types
 import weakref
+from collections import deque
 
 import pytest
 import torch
@@ -36,7 +37,8 @@ from megatron.core.inference.coresident.prefill_worker import (
 )
 from megatron.core.inference.engine_factory import build_dynamic_inference_engine
 from megatron.core.inference.engines.dynamic.loop import EngineState
-from megatron.core.inference.inference_request import Status
+from megatron.core.inference.engines.dynamic.requests import _weight_scoped_salt
+from megatron.core.inference.inference_request import DynamicInferenceRequest, Status
 from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.inference.thread_state import thread_state_scope
@@ -54,6 +56,7 @@ from megatron.core.transformer.cuda_graphs import (
     forget_cuda_graphs,
 )
 from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
+from megatron.core.transformer.moe.token_dispatcher_inference import NVLSAllGatherVDispatcher
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.inference.engines.ssm_test_helpers import (
     hybrid_mixer_kwargs,
@@ -427,6 +430,28 @@ def test_coresident_engine_survives_a_worker_failure(coresident_env):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 @torch.inference_mode()
+def test_shutdown_after_planning_failure(coresident_env, monkeypatch):
+    """A failed plan consumes the previous reply without starting another round."""
+    engine = _engine(_model("transformer"), "transformer")
+
+    def fail_planning():
+        raise RuntimeError("injected wave planning failure")
+
+    def unexpected_wait():
+        pytest.fail("No prefill round is outstanding")
+
+    monkeypatch.setattr(engine, "_start_wave", fail_planning)
+    try:
+        with pytest.raises(RuntimeError, match="injected wave planning failure"):
+            _generate(engine, [[1, 2, 3]], tokens=2)
+        # Fail promptly if shutdown would block on an empty answer queue.
+        monkeypatch.setattr(engine, "_finish_round", unexpected_wait)
+    finally:
+        _shutdown(engine)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@torch.inference_mode()
 def test_coresident_engine_holds_its_thread(coresident_env):
     """Checks that a serving engine owns its thread state's decoupled-barrier setting.
 
@@ -483,6 +508,20 @@ def test_coresident_shutdown_frees_the_prefill_copy(coresident_env):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 def test_shared_expert_stream_per_partition(coresident_env, monkeypatch):
     """A single host thread captures decode and multiple prefill partitions."""
+    launches = []
+
+    class SharedExpert(torch.nn.Module):
+        def forward(self, hidden):
+            launches.append(torch.cuda.current_stream())
+            return hidden + 1
+
+    # Exercise the non-latent shared-expert path without allocating the NVLS buffers.
+    class Dispatcher:
+        _symm_agv_routing = None
+        _external_shared_expert_launch = False
+        shared_experts = SharedExpert()
+
+    dispatcher = Dispatcher()
     ordinary = torch.cuda.Stream()
     monkeypatch.setattr(SharedExpertMLP, "stream", ordinary)
     partitions = [whole_device_partition(), *sm_partitions([8, 16])]
@@ -497,6 +536,13 @@ def test_shared_expert_stream_per_partition(coresident_env, monkeypatch):
         for partition, side in zip(partitions, sides):
             with torch.cuda.stream(partition.stream):
                 assert SharedExpertMLP.inference_stream() is side
+                hidden = torch.ones((2, 1, 3), device="cuda")
+                flat, _ = NVLSAllGatherVDispatcher.dispatch_preprocess(
+                    dispatcher, hidden, None, None
+                )
+                out = NVLSAllGatherVDispatcher.combine_postprocess(dispatcher, flat)
+                assert launches[-1] == side
+                assert torch.equal(out, hidden * 2 + 1)
         assert SharedExpertMLP.inference_stream() is ordinary
     finally:
         release_partitions(partitions)
@@ -514,8 +560,15 @@ def test_coresident_engine_records_first_token_before_decode(coresident_env):
     # Keep prefilled prompts out of the decode batch for now.
     engine.schedule_waiting_requests = lambda: None
     params = SamplingParams(num_tokens_to_generate=4, termination_id=-1, top_k=1)
-    prompts = [torch.randint(1, VOCAB, (n,)).tolist() for n in (40, 300)]
+    engine.controller.tokenizer.tokenize = lambda text: list(text.encode())
+    engine.controller.tokenizer.bos = 0
+    prompts = ["a" * 40, torch.randint(1, VOCAB, (300,)).tolist()]
     futures = [engine.add_request(i, prompt, params) for i, prompt in enumerate(prompts)]
+    # Both input forms stay on the host for prefix lookup before the worker runs.
+    for i, expected in enumerate([list(prompts[0].encode()), prompts[1]]):
+        tokens = engine.get_request(i).prompt_tokens
+        assert tokens.device.type == "cpu"
+        assert tokens.tolist() == expected
     for _ in range(1000):
         if len(engine._prefilled) == len(prompts):
             break
@@ -640,6 +693,52 @@ def test_a_failing_rank_fails_the_server(failure):
     assert "Traceback" in output
 
 
+def test_abandoned_chunk_does_not_inherit_cached_prefix_across_refit():
+    def prompt(request_id, epoch):
+        return DynamicInferenceRequest(
+            request_id=request_id,
+            prompt_tokens=torch.arange(17, dtype=torch.int64, device="cpu"),
+            sampling_params=SamplingParams(num_tokens_to_generate=4),
+            block_size_tokens=4,
+            enable_prefix_caching=True,
+            block_hash_salt=_weight_scoped_salt(epoch, None),
+        )
+
+    # The first chunk hit an old block and computed the second. Suspend
+    # between waves. No token was sampled and no page remains pinned.
+    req = prompt(1, 0)
+    previous_hashes = req.precomputed_block_hashes.copy()
+    req.finished_chunk_token_count = 8
+    req.remaining_prompt_tokens = req.prompt_tokens[8:]
+    req.num_matched_prefix_blocks = 1
+    req.num_cached_tokens = 4
+    released = []
+    engine = types.SimpleNamespace(
+        context=types.SimpleNamespace(
+            chunked_prefill_request_id=-1,
+            release_prefill_resources=lambda blocks, slot: released.append((blocks, slot)),
+        ),
+        requests={1: types.SimpleNamespace(record=[req])},
+        _chunked={1: ([10, 11], None)},
+        _offloaded=deque([1]),
+        _prefilled=deque(),
+        _wave=[],
+        waiting_request_ids=deque(),
+        _weight_epoch=0,
+    )
+    engine._release_chunked = CoresidentDynamicInferenceEngine._release_chunked.__get__(engine)
+    engine.get_request = CoresidentDynamicInferenceEngine.get_request.__get__(engine)
+    CoresidentDynamicInferenceEngine._requeue_unprefilled(engine)
+    assert released == [([10, 11], None)]
+    assert list(engine.waiting_request_ids) == [1]
+    assert req.remaining_prompt_tokens is req.prompt_tokens
+    engine._weight_epoch += 1
+    CoresidentDynamicInferenceEngine._resalt_unprefilled_requests(engine)
+    assert req.precomputed_block_hashes != previous_hashes
+    assert req.precomputed_block_hashes == prompt(2, 1).precomputed_block_hashes
+    assert req.num_cached_tokens == req.num_matched_prefix_blocks == 0
+
+
 def test_decode_only_rank_limits_a_peers_prefill():
     """An empty local wave must still protect decode from a peer's full-device forward."""
     sent = []
@@ -655,6 +754,8 @@ def test_decode_only_rank_limits_a_peers_prefill():
         context=types.SimpleNamespace(total_request_count=1),
         waiting_request_ids=[],
         _wave=[],
+        _prefilled=deque(),
+        _offloaded=deque(),
         state=EngineState.RUNNING,
         _finish_round=lambda: None,
         _start_wave=lambda: 0,
@@ -667,6 +768,22 @@ def test_decode_only_rank_limits_a_peers_prefill():
     assert [r.level for r in sent] == [0, 2, 0]
     assert all(not r.prompts and not r.tokens for r in sent)
     assert sent[0] is sent[2]
+
+    # A first token is ready, but admission to the next decode step is still pending.
+    engine.context.total_request_count = 0
+    engine._finish_round = lambda: engine._prefilled.append(1)
+    engine._round_done = True
+    CoresidentDynamicInferenceEngine._exchange_prefill(engine, evicted=0)
+    assert sent[-1] is engine._decode_only_round
+
+    # Protect that step even when this rank has its own next wave.
+    engine._finish_round = lambda: None
+    engine._wave = [object()]
+    engine._start_wave = lambda: 128
+    engine._round_done = True
+    CoresidentDynamicInferenceEngine._exchange_prefill(engine, evicted=0)
+    assert sent[-1].level < engine._empty_round.level
+    assert sent[-1].tokens == 128
 
 
 def test_rejects_unsupported_configurations():
@@ -863,7 +980,10 @@ def test_rejects_multimodal_models():
 @pytest.mark.parametrize("model_type", ["transformer", "hybrid"])
 def test_coresident_speculation(coresident_env, model_type):
     model = _model(model_type, mtp=True)
-    prompts = [torch.randint(1, VOCAB, (n,)).tolist() for n in (255, 256, 513, 17)]
+    # Exact multiples of the 512-token wave leave no implicit padding for the
+    # carried boundary hidden on the last chunk. Also exercise a one-token tail.
+    lengths = (1024, 255, 256, 513)
+    prompts = [torch.randint(1, VOCAB, (n,)).tolist() for n in lengths]
     native = _native(model, model_type, KVCacheManagementMode.PERSIST)
     reference = _generate(native, prompts, tokens=7)
     _shutdown(native, model)
@@ -875,6 +995,15 @@ def test_coresident_speculation(coresident_env, model_type):
     )
     try:
         assert engine.context.enable_mtp_kv_cache
+        worker_context = engine._worker.executor.context
+        assert worker_context.config.disaggregation_role is None
+        assert not worker_context._moe_tight_decode_graphs
+        assert engine.context._moe_tight_decode_graphs
+        # A warmup on resume must preserve the published bookkeeping, including padding.
+        view = engine.context.gpu_view
+        before = view._buf.clone()
+        engine._warmup_mtp_decode_metadata()
+        assert torch.equal(view._buf.view(torch.uint8), before.view(torch.uint8))
         for batch in range(2):
             results = _generate(engine, prompts, tokens=7, first_id=batch * len(prompts))
             assert [r.generated_tokens for r in results] == [r.generated_tokens for r in reference]

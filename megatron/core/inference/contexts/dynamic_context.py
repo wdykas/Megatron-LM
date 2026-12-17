@@ -5,7 +5,7 @@ import math
 import operator
 import warnings
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch  # type: ignore
@@ -1236,7 +1236,13 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 or model_config.inference_moe_nvfp4_recipe is not None
             )
         )
-        self._moe_tight_decode_graphs = inference_config.disaggregation_role != "prefill"
+        # The co-resident worker always prefills. An idle EP peer participates
+        # with the same one-request dummy as a disaggregated prefill engine.
+        # Keep this local to graph sizing, without changing the engine's role.
+        graph_role = (
+            "prefill" if self._shared_cache is not None else inference_config.disaggregation_role
+        )
+        self._moe_tight_decode_graphs = graph_role != "prefill"
         self._moe_step_row_bound: Optional[int] = None
         # GPU-side decode prepare (see `gpu_prepare_ready`): the published layout a steady decode
         # step re-launches, and an EP graph agreement already made for the coming
@@ -1325,7 +1331,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         self.cuda_graph_batch_dimensions_list = (
             CUDAGraphBatchDimensionBuilder.graphs_for_disaggregation_role(
                 full_graph_list,
-                inference_config.disaggregation_role,
+                graph_role,
                 strict=self.is_hybrid_model,
                 num_speculative_tokens=self.num_speculative_tokens,
             )
@@ -1339,9 +1345,9 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 {dims.token_count for dims in self.cuda_graph_batch_dimensions_list}, reverse=True
             )
             logging.info(
-                "PD %s engine: capturing %d of %d CUDA graphs (a PD prefill engine never runs "
+                "%s engine: capturing %d of %d CUDA graphs (a prefill engine never runs "
                 "the others; a PD decode engine runs its eviction-recovery prefills eager)",
-                inference_config.disaggregation_role,
+                graph_role,
                 len(self.cuda_graph_batch_dimensions_list),
                 len(full_graph_list),
             )
@@ -1350,7 +1356,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             self._init_moe_row_bounds(
                 tp_size=tp_size,
                 sequence_parallel=getattr(model_config, "sequence_parallel", False),
-                loose_decode_graphs=inference_config.disaggregation_role != "decode",
+                loose_decode_graphs=graph_role != "decode",
             )
 
         # Allocate per-step dispatcher buffers upfront so update_metadata never
@@ -3711,7 +3717,21 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             self._preagreed_step_graph = None
             assert agreed_dims == batch_dimensions, (agreed_dims, batch_dimensions)
         else:
-            best_graph = self._agree_step_graph(batch_dimensions)
+            graph_dimensions = batch_dimensions
+            if (
+                self._shared_cache is not None
+                and self.enable_mtp_kv_cache
+                and self.num_prefill_requests
+                and self.chunked_prefill_request_id == -1
+                and self.mtp_metadata.chunk_boundary_valid
+            ):
+                # Co-resident MTP reuses the main graph's padded shape. The carried
+                # boundary hidden needs an extra row on a final continuation. Only
+                # the graph choice changes, never the number of actual input tokens.
+                graph_dimensions = replace(
+                    batch_dimensions, token_count=batch_dimensions.token_count + 1
+                )
+            best_graph = self._agree_step_graph(graph_dimensions)
         self._using_cuda_graph_this_step = best_graph is not None
         if best_graph is None and self._role_graph_check is not None:
             self._check_role_graphs_cover_eager_step(batch_dimensions)

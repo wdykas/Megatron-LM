@@ -92,6 +92,9 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         prefill_worker: The worker that prefills the engine's prompts.
     """
 
+    # Plan on the host. The prefill worker uploads its prompt when it runs.
+    _host_prompt_tokens = True
+
     # The worker's expert-parallel dummy forwards write to this reserved slot, so they
     # never touch a live request's recurrent state.
     requires_recurrent_state_dummy_slot = True
@@ -110,6 +113,7 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         self._result: Optional[RoundResult] = None  # the worker's answer, not yet collected
         self._failure: Optional[BaseException] = None  # what stopped the worker thread
         self._round_done = False
+        self._round_pending = False
         # Lets planned prompts hold pages and recurrent-state slots before they own a row.
         context.kv_transfer_enabled = True
         self._offloaded = deque()  # request ids waiting for a prefill wave
@@ -167,6 +171,51 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
             SymmetricMemoryManager.set_decoupled_barriers(_Serving.previous_barriers)
             _Serving.engine = None
 
+    def _warmup_mtp_decode_metadata(self) -> None:
+        """Load the steady decode Triton kernel before the other thread runs collectives.
+
+        CUDA_MODULE_LOADING=EAGER still needs Triton to load each compiled module once.
+        Loading during decode can wait for a prefill collective whose peers are waiting
+        on decode graph agreement. The kernel specializes on powers of two of the padded
+        request count. With zero active requests it writes only the four length arrays.
+        """
+        from megatron.core.inference.text_generation_controllers.mtp_utils_triton import (
+            mtp_commit_step_metadata,
+        )
+
+        context = self.context
+        view = context.gpu_view
+        lengths = (
+            view.mha_query_lengths,
+            view.mha_kv_seq_lengths,
+            view.mha_cu_query_seq_lengths,
+            view.mha_cu_kv_seq_lengths,
+        )
+        saved = [tensor.clone() for tensor in lengths]
+        positions = torch.empty(1, dtype=torch.int64, device=view.mha_block_table.device)
+        dsa_lengths = None
+        if context.cache_dsa_indexer_keys:
+            dsa_lengths = torch.empty(1, dtype=torch.int32, device=positions.device)
+        try:
+            for power in range((context.max_requests - 1).bit_length() + 1):
+                mtp_commit_step_metadata(
+                    gpu_view=view,
+                    accepted_counts=None,
+                    base_positions=positions,
+                    block_table=view.mha_block_table,
+                    active_request_count=0,
+                    padded_count=min(1 << power, context.max_requests),
+                    num_slots=context.num_speculative_tokens + 1,
+                    block_size_tokens=context.block_size_tokens,
+                    dummy_block_idx=context.kv_block_allocator.dummy_block_idx,
+                    main_decode=True,
+                    request_kv_offsets=view.request_kv_length_offsets,
+                    dsa_decode_lengths=dsa_lengths,
+                )
+        finally:
+            for dest, src in zip(lengths, saved):
+                dest.copy_(src)
+
     def create_cuda_graphs(self, reset_context: bool = True):
         self._use_stream()
         if self._worker.model is None:
@@ -181,6 +230,8 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         try:
             super().create_cuda_graphs(reset_context=reset_context)
             context = self.context
+            if context.num_speculative_tokens:
+                self._warmup_mtp_decode_metadata()
             if context.is_hybrid_model and context.num_speculative_tokens:
                 # Load the Mamba rewind kernels with a prefill row (no state writes).
                 from megatron.core.inference.text_generation_controllers.mtp_utils_triton import (
@@ -209,6 +260,7 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         """Start the worker thread and the queues used to talk to it."""
         self._ready.record()
         self._rounds, self._answers = self._worker.start(self.context, self._ready)
+        self._round_pending = True  # The worker sends an initial empty result.
         levels = [level.sm_count for level in self._worker.executor.sm_levels]
         if levels != self._prefill_levels:
             # Rebuild the scheduler only when the levels change, so its measurements
@@ -231,12 +283,16 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         if self._rounds is None:
             return
         try:
-            self._finish_round()
+            # A failure in collection or planning leaves the worker waiting for
+            # a new round. No answer is due in that case.
+            if self._round_pending:
+                self._finish_round()
         finally:
             self._rounds.put(None)
             self._worker.join()
             self._rounds = self._answers = self._result = self._failure = None
             self._round_done = False
+            self._round_pending = False
             self._requeue_unprefilled()
 
     def _requeue_unprefilled(self) -> None:
@@ -266,6 +322,9 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
             request.remaining_prompt_tokens = request.prompt_tokens
             request.finished_chunk_token_count = 0
             request.num_matched_prefix_blocks = 0
+            # All pages were released. A cached prefix from an abandoned chunk
+            # must not keep this restart on the old weight epoch at resume.
+            request.num_cached_tokens = 0
         self.waiting_request_ids.extendleft(reversed(restart))
 
     def suspend(self):
@@ -363,6 +422,7 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         while self._result is None:
             self._receive(self._answers.get())
         result, self._result = self._result, None
+        self._round_pending = False
         self.sm_scheduler.round_finished(result.tokens, result.seconds)
         self._collect(result)
 
@@ -477,14 +537,18 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         # the last round, possibly nothing. The workers run one joint forward if any of
         # them has prompts.
         tokens = self._start_wave() if running else 0
+        # This round overlaps the next decode step. It can already include the
+        # prompts just collected, even though they do not own decode rows yet.
+        decode_requests = self.context.total_request_count + len(self._prefilled)
         if not self._wave:
-            decoding = running and self.context.total_request_count
+            decoding = running and decode_requests
             self._rounds.put(self._decode_only_round if decoding else self._empty_round)
+            self._round_pending = True
             return
         prefill_sms = scheduler.decide(
             SmState(
                 now=now,
-                decode_requests=self.context.total_request_count,
+                decode_requests=decode_requests,
                 round_tokens=tokens,
                 queued_tokens=sum(
                     self.get_request(request_id).remaining_prompt_length
@@ -494,6 +558,7 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
             )
         )
         self._rounds.put(Round(self._wave, self._prefill_levels.index(prefill_sms), tokens))
+        self._round_pending = True
         scheduler.round_sent(prefill_sms)
 
     def _admit_pending_kv_imports(self) -> int:
@@ -551,6 +616,7 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         )
         tokens = 0
         prompts = self._wave
+        wave_limit = executor.max_wave_tokens
         while self._offloaded and len(prompts) < rows:
             request = self.get_request(self._offloaded[0])
             if request.sampling_params.num_tokens_to_generate == 0:
@@ -560,9 +626,21 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
                 self._complete_without_forward(request.request_id)
                 continue
             # Prompts longer than the prefill budget run as consecutive chunks, one per wave.
-            chunk = self._chunk_length(
-                request, executor.max_wave_tokens - tokens, first=not prompts
-            )
+            # A final continuation commits the carried boundary hidden as well as
+            # the new rows. Keep that extra row inside the largest warmed graph.
+            # An intermediate chunk replaces its last row with the carry, so it
+            # can still use the full budget and end on a block boundary.
+            if (
+                context.enable_mtp_kv_cache
+                and request.finished_chunk_token_count
+                and request.remaining_prompt_length <= wave_limit - tokens
+            ):
+                wave_limit -= 1
+                if wave_limit == tokens:
+                    if prompts:
+                        break
+                    raise ValueError("MTP continuation requires at least two prefill rows")
+            chunk = self._chunk_length(request, wave_limit - tokens, first=not prompts)
             if chunk is None:
                 break
             # Admit as native scheduling does. A new prompt waits while decode requests are
@@ -613,7 +691,7 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
             # The MTP draft cache carries one boundary hidden state across waves.
             if context.enable_mtp_kv_cache and chunk < request.remaining_prompt_length:
                 break
-            if tokens >= executor.max_wave_tokens:
+            if tokens >= wave_limit:
                 break
         if not prompts:
             return 0

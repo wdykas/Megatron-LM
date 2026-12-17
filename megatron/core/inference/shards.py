@@ -161,6 +161,9 @@ def build_inference_pg_collection(
         mp=mp_group,
         expt_tp=expt_tp_group,
         expt_dp=expt_dp_group,
+        # Inference has no expert weight rematerialization. Grouped linear checkpoint
+        # metadata uses this group to distinguish replicas of the same expert.
+        expt_dp_gtp_remat=expt_dp_group,
         tp_ep=tp_ep_group,
         tp_ep_pp=tp_ep_pp_group,
         dp_cp=dp_cp_group,

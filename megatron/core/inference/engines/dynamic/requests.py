@@ -81,6 +81,9 @@ class RequestEntry:
 class RequestIntakeMixin:
     """Request admission and prefill scheduling for `DynamicInferenceEngine`."""
 
+    # Engines that prefill on this thread stage token IDs on its device.
+    _host_prompt_tokens = False
+
     def _finalize_request(self, request_entry: RequestEntry) -> DynamicInferenceRequest:
         """Record the end of a request whose status is terminal and merge its record."""
         request = request_entry.record[-1]
@@ -559,24 +562,26 @@ class RequestIntakeMixin:
         self.controller.inference_wrapped_model.validate_input_modalities(*input_modalities)
 
         prompt_str = None
-        # Tokenize prompt if text. Move prompt tokens to the CUDA device for inference.
-        if isinstance(prompt, str):
-            # Tokenize prompt if text. Support legacy single-arg mocks.
-            prompt_str = prompt
-            try:
-                prompt_token_ids = self.controller.tokenize_prompt(
-                    self.controller.tokenizer, prompt, sampling_params.add_BOS
-                )
-            except TypeError:
-                prompt_token_ids = self.controller.tokenize_prompt(
-                    self.controller.tokenizer, prompt
-                )
+        # Prefix hashing and MTP successor checks read token IDs on the CPU.
+        # Avoid a round trip per block when another worker owns prefill.
+        if isinstance(prompt, (str, list)):
+            prompt_token_ids = prompt
+            if isinstance(prompt, str):
+                # Tokenize prompt if text. Support legacy single-arg mocks.
+                prompt_str = prompt
+                try:
+                    prompt_token_ids = self.controller.tokenize_prompt(
+                        self.controller.tokenizer, prompt, sampling_params.add_BOS
+                    )
+                except TypeError:
+                    prompt_token_ids = self.controller.tokenize_prompt(
+                        self.controller.tokenizer, prompt
+                    )
             tokens = torch.tensor(
-                prompt_token_ids, dtype=torch.int64, device=torch.cuda.current_device()
+                prompt_token_ids,
+                dtype=torch.int64,
+                device="cpu" if self._host_prompt_tokens else torch.cuda.current_device(),
             )
-        elif isinstance(prompt, list):
-            # Convert List[int] -> Tensor.
-            tokens = torch.tensor(prompt, dtype=torch.int64, device=torch.cuda.current_device())
         elif isinstance(prompt, torch.Tensor):
             # Prompt already tokenized. A CPU tensor stays on the CPU: a disaggregated decode
             # import hands its prompt over this way, since it is never prefilled here.

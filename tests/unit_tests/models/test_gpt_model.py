@@ -84,6 +84,40 @@ class TestGPTModel:
         num_weights = sum([p.numel() for p in self.gpt_model.parameters()])
         assert num_weights == 6240
 
+    @pytest.mark.parametrize("sequence_parallel", [True, False])
+    def test_last_token_vocab_gather_waits_for_sequence_gather(self, sequence_parallel):
+        """The two inference gathers reuse the same TP symmetric buffer."""
+        model = self.gpt_model.eval()
+        model.output_layer.sequence_parallel = sequence_parallel
+        hidden = torch.ones(2, 1, model.config.hidden_size)
+        context = MagicMock(num_speculative_tokens=0, logits_output_buffer=None)
+        context.config.materialize_only_last_token_logits = True
+        context.is_static_batching.return_value = False
+        context.is_dynamic_batching.return_value = True
+        context.last_token_logits.return_value = hidden[-1]
+        with (
+            InferenceMode.active(),
+            patch(
+                "megatron.core.models.gpt.gpt_model.inference_gather_from_sequence_parallel_region",
+                return_value=(hidden,),
+            ) as gather,
+            patch.object(model.output_layer, "forward", return_value=(hidden, None)) as head,
+        ):
+            model._postprocess(
+                hidden_states=hidden,
+                input_ids=None,
+                position_ids=None,
+                labels=None,
+                rotary_pos_emb=None,
+                rotary_pos_cos=None,
+                rotary_pos_sin=None,
+                runtime_gather_output=True,
+                inference_context=context,
+            )
+        assert gather.called is sequence_parallel
+        assert head.call_args.kwargs["inference_tp_ag_barrier"] is sequence_parallel
+        assert model.output_layer.sequence_parallel is sequence_parallel
+
     def test_constructor_rejects_hash_routed_moe(self):
         config = TransformerConfig(
             num_layers=2,

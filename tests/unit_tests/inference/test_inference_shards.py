@@ -345,6 +345,10 @@ def test_shard_pg_collection_satisfies_mtp_hsm_groups():
             assert torch.distributed.get_process_group_ranks(group) == [
                 torch.distributed.get_rank()
             ]
+        # Grouped linear uses this rank for each expert's replicated extra state.
+        assert pgc.expt_dp_gtp_remat is pgc.expt_dp
+        assert get_pg_size(pgc.expt_dp_gtp_remat) == get_pg_size(pgc.dp)
+        assert get_pg_rank(pgc.expt_dp_gtp_remat) == get_pg_rank(pgc.dp)
         assert get_pg_size(pgc.dp) == (
             half if torch.distributed.get_rank() < half else world - half
         )

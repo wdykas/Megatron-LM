@@ -952,6 +952,9 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             hidden_states,
             weight=output_weight,
             runtime_gather_output=runtime_gather_output,
+            # The manual sequence gather above also uses the TP symmetric buffer.
+            # Every rank must finish reading it before the vocabulary gather writes.
+            inference_tp_ag_barrier=sequence_parallel_override,
             output_dtype=torch.float32 if emit_fp32 else None,
             gather_output_into=logits_into,
         )
