@@ -252,7 +252,23 @@ These eight-GPU Green tests used Nano MXFP8, TP4, EP8 for both roles, two contin
 | Combine four result transfers into one with fused verification enabled | −0.42% | −1.18% | −1.78% | −1.81% |
 | Write draft positions directly with fused verification enabled | −1.49% | −2.04% | −2.98% | +0.10% |
 
-Combining transfers reduced the full decode span in all eight blocks, from 2,351.77 to 2,341.85 ms on average. Having the verifier write draft positions directly saved a second pass and reduced the span in all eight blocks of a separate run, from 2,414.56 to 2,378.54 ms. The two changes have yet to be measured together.
+Combining transfers reduced the full decode span in all eight blocks, from 2,351.77 to 2,341.85 ms on average. Having the verifier write draft positions directly saved a second pass and reduced the span in all eight blocks of a separate run, from 2,414.56 to 2,378.54 ms.
+
+We then tested both changes together with sampled targets at temperature 1 and top-p 0.95. Both arms used fused verification and two greedy drafts. Outputs, handoffs and positions matched. The full span fell in seven of eight blocks. The median block change was −0.95%. The change in mean duration was −3.03% (7,285.67 to 7,065.10 ms). Large stalls in both arms made the mean sensitive to two blocks, which changed by −17.89% and +4.62%. All episodes count. Mean episode p90 step gaps fell 1.81%. The two synthetic continuations accepted about 17% of drafts compared with about 85% on live SWE, so these numbers are a weak predictor of the live gain.
+
+### Sending the next graph size earlier
+
+On a steady decode step, each rank already knows how many rows it needs before sampling. We tested sending the request at that point and reading the group maximum at the usual time. Every rank still uses the agreed shape. This lets message delivery overlap the two draft passes.
+
+The separate Green experiment used eight GB200s, Nano MXFP8, TP4, EP8 for both phases, greedy MTP2, fused verification and 768 synthetic prefill waves. Each of eight blocks included all four settings once. The control used the same instrumented receiver and all ranks sent after drafting.
+
+| Change from control | Full decode span | Mean episode p90 step gap | Mean episode p99 step gap | Prefill service |
+|---|---:|---:|---:|---:|
+| Send early on all eligible ranks | −1.98% | −1.28% | −5.70% | −1.71% |
+| Send from one rank per TP4 group | −0.67% | −0.02% | −1.85% | −1.71% |
+| Combine both changes | −1.83% | −1.17% | −5.08% | −1.50% |
+
+Early sends alone shortened the full span in all eight blocks. The first nine decode steps from each prefill release saved 118 µs per step on average, compared with 36 µs at steps 18 through 20. The early saving exceeded the later saving in every block. This suggests that overlapping the messages helps most when a prefill starts. Check the effect at EP32 with the standard receiver and real session histories.
 
 These changes could also help NIXL. The synthetic step gaps measure decoder timing. The live comparison still needs request-level TPOT, TTFT and raw generated tokens per second with the same optimizations available to both systems.
 
