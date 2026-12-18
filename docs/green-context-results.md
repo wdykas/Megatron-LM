@@ -83,6 +83,31 @@ In both Green-first tests, about 11% fewer requests were generating at once. Gre
 
 At 64 agents in the Green-first run, 24 Green tool calls took over 30 seconds. For five of them, the same command on the same task returned identical output in under 10 seconds during the paired NIXL run. This small matched sample shows that tool time can vary even when the command and output match. The measurements retain all tool waits and every output token in the scoring window.
 
+**Green local MTP setup**
+
+| Agents | System | Raw tokens/s | Median TTFT (ms) | p90 TTFT (ms) | Median TPOT (ms) | p90 TPOT (ms) |
+|---:|---|---:|---:|---:|---:|---:|
+| 64 | Green | 9,521 | 101.52 | 159.19 | 2.044 | 2.349 |
+| 64 | NIXL | 9,186 | 111.89 | 181.27 | 2.074 | 2.369 |
+| 100 | Green | 12,720 | 113.20 | 184.70 | 2.168 | 2.493 |
+| 100 | NIXL | 14,204 | 128.63 | 210.35 | 2.278 | 2.685 |
+
+| Agents | Green tokens/s change | TTFT median / p90 change | TPOT median / p90 change | Mean requests generating, Green / NIXL | Tool ms per request started, Green / NIXL |
+|---:|---:|---:|---:|---:|---:|
+| 64 | +3.64% | -9.26% / -12.18% | -1.46% / -0.86% | 18.37 / 18.25 | 1,259 / 1,191 |
+| 100 | -10.45% | -11.99% / -12.19% | -4.84% / -7.14% | 26.26 / 31.44 | 1,274 / 1,155 |
+
+Green ran first. For single-prompt prefills, Green reused the local hidden states and token mapping when preparing the MTP draft. Both systems used the same two-token lookahead. The comparison includes all tool calls and the original output token counts.
+
+| Agents | Tokens/s per generating request, Green / NIXL | Change per generating request | Change in mean requests generating |
+|---|---:|---:|---:|
+| 64 | 518.3 / 503.3 | +2.99% | +0.63% |
+| 100 | 484.4 / 451.7 | +7.24% | -16.49% |
+
+At 64 agents, Green had 3.64% more throughput and lower median and p90 TTFT and TPOT. At 100, it still had lower latency and generated 7.24% more tokens per second per active request. With 16.49% fewer requests generating at once, total throughput fell 10.45%. Green spent more time in tool calls per request start and produced fewer output tokens per start in that window.
+
+This comparison includes both systems end to end. It cannot isolate the effect of local MTP setup from the variation in agent responses and tool calls.
+
 ### Initial six-load sweep
 
 **17 December 2026.** Both systems used native MTP prefill graph replay on the same 64 GB200 GPUs. This experiment used TP4, EP32 in both phases, greedy MTP2, FlashInfer MXFP8 grouped experts and BF16 combine. NIXL ran first on a 32/32 split. Green shared all 64 GPUs and used gather and broadcast for the prefill scheduling vote. These are experimental builds. The shared source branch does not include every optimization under test.
