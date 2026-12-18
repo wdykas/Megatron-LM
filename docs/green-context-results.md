@@ -28,6 +28,42 @@ Keep the expert-stream router for the next comparison. This was a synthetic test
 
 ## Matched native MTP replay
 
+### EP8 prefill and EP32 decode with group activity tracking
+
+We ran NIXL first, then Green on the same 64 GB200 GPUs. Both used Nemotron 4 Nano on live SWE-bench Verified with TP4, greedy MTP2, MXFP8, BF16 combine and native MTP replay. Green shared all 64 GPUs across two EP32 decode groups. NIXL allocated 32 GPUs to each phase. Green checked whether the wider decode group was busy before letting a locally idle EP8 prefill group use the full GPU.
+
+Each window counts raw generated tokens over 150 seconds. Latencies are in milliseconds. Mean generating is the average number of concurrent requests between first token and completion. The last column counts tool commands stopped after the deadline and grace period. We retained all tool time inside the scoring window.
+
+| Agents | System | Tokens/s | TTFT median / p90 | TPOT median / p90 | Mean generating | Tool ms per start | Stopped tools |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 32 | Green | 4,920.2 | 88.36 / 137.34 | 1.928 / 2.212 | 9.0 | 1,281 | 0 |
+| 32 | NIXL | 5,004.6 | 92.33 / 146.14 | 1.892 / 2.148 | 9.3 | 1,171 | 0 |
+| 64 | Green | 8,688.9 | 98.03 / 156.91 | 2.045 / 2.366 | 17.1 | 1,378 | 1 |
+| 64 | NIXL | 9,744.6 | 104.14 / 172.42 | 2.082 / 2.389 | 19.3 | 1,220 | 0 |
+| 100 | Green | 13,293.0 | 103.77 / 180.49 | 2.177 / 2.551 | 27.7 | 1,483 | 0 |
+| 100 | NIXL | 13,717.8 | 112.07 / 198.78 | 2.283 / 2.671 | 30.3 | 1,220 | 0 |
+| 150 | Green | 18,270.2 | 122.46 / 219.88 | 2.358 / 2.720 | 41.2 | 1,513 | 3 |
+| 150 | NIXL | 18,482.5 | 126.37 / 227.00 | 2.978 / 3.436 | 52.4 | 1,365 | 0 |
+| 200 | Green | 23,073.0 | 152.28 / 312.63 | 2.534 / 2.960 | 56.3 | 1,636 | 4 |
+| 200 | NIXL | 21,148.4 | 145.73 / 287.61 | 3.235 / 3.706 | 66.6 | 1,499 | 0 |
+| 250 | Green | 26,306.7 | 212.37 / 548.48 | 2.738 / 3.252 | 69.9 | 1,581 | 3 |
+| 250 | NIXL | 22,170.2 | 153.77 / 340.64 | 3.209 / 3.654 | 69.6 | 2,038 | 4 |
+
+Positive throughput changes and negative latency changes favor Green. The last column compares Green with the highest audited NIXL rate at each load, including EP8 decode. All other changes use this allocation’s NIXL measurements.
+
+| Agents | Paired throughput | TTFT median / p90 | TPOT median / p90 | Throughput vs fastest NIXL |
+|---:|---:|---:|---:|---:|
+| 32 | -1.69% | -4.30% / -6.03% | +1.89% / +2.97% | -21.76% |
+| 64 | -10.83% | -5.87% / -8.99% | -1.78% / -0.96% | -19.10% |
+| 100 | -3.10% | -7.41% / -9.20% | -4.66% / -4.51% | -17.84% |
+| 150 | -1.15% | -3.09% / -3.14% | -20.84% / -20.84% | -10.38% |
+| 200 | +9.10% | +4.50% / +8.70% | -21.67% / -20.12% | -11.99% |
+| 250 | +18.66% | +38.11% / +61.01% | -14.69% / -11.01% | -11.73% |
+
+Green produced fewer tokens per second at 32 through 150 agents and more at 200 and 250. It remained below the fastest historical NIXL throughput at all six loads. The 250-agent run also spent 457 ms less in tools per start on Green. Tool waits change how often agents send prompts, so this pair alone cannot isolate the benefit of group activity tracking.
+
+At 250 agents Green took 58.6 ms longer to return the first token at the median and 207.8 ms longer at p90. For requests in each system’s 45th to 55th percentile of first-token latency, Green averaged 63.7 ms longer from client start to engine submission, 5.8 ms less from submission to the first raw token and 0.8 ms more for delivery. The first interval includes transport, queueing and prompt processing. We have not isolated those costs yet.
+
 ### Paired checks at 64 and 100 agents
 
 Each pair used one allocation of 64 GB200 GPUs for both systems, with a separate 150-second scoring window per load. Green shared all GPUs. NIXL split them evenly between prefill and decode. Both used TP4, EP32 in both phases, greedy MTP2, native replay, MXFP8 grouped experts and BF16 combine. Live agent responses and tool calls vary between runs. Each comparison below uses the NIXL run from the same allocation.
