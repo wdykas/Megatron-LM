@@ -223,6 +223,39 @@ A separate eight-GPU Nsight Systems test showed slower decode steps at both ends
 
 Giving prefill the entire GPU cut planning through collection time by 18.01% but worsened p90 decode step time by 9.79%. Reusing idle prefill setup changed full decode time by only −0.15%. Neither experiment warrants changing the default.
 
+### Why concurrent prefills can cost less
+
+On 16 GB200s running Nano MXFP8 with MTP2, two independent EP8 prefill groups shared an EP16 decoder. Each of the four TP4 lanes kept generating. The injected prompts ended after one token, so they never joined the decoder. This isolates how much prefill interferes with existing requests.
+
+| Prefill timing | Extra time over 42 decode steps vs quiet |
+|---|---:|
+| One group, averaged across sides | 4.64 ms |
+| Both groups starting together | 4.88 ms |
+| Starts three decode steps apart | 6.38 ms |
+| Starts eleven decode steps apart | 9.80 ms |
+
+The same two prompts cost 4.93 ms more on average when separated by eleven steps. Simultaneous starts were faster in 44 of 48 matched windows. A decoder waiting for its slowest lane can absorb two slow lanes in the same interval. Delaying an already queued request to create that overlap would add waiting time.
+
+We checked whether the router could send new work to a decoder group already affected by prefill, without waiting. We screened for prompts with at most one advertised prefix block and an alternative EP32 group that had dispatched prefill in the last 15 ms. Only 16 of 4,317 starts at 64 agents and 23 of 6,089 starts at 100 agents were candidates in the live traces. Even those candidates might lose cache reuse. Keep prefix affinity and release ready work promptly.
+
+### What waits at handoff
+
+The KV cache stays in place. The decoder still has to notice that prefill finished and admit the request. Across four rank traces, Nsight Systems showed one nonblocking decoder query on a prefill event and no identified blocking decoder wait on a prefill event. Six events had unknown sources. A separate EP32 host trace measured 3,788 completions. The first opportunity to poll came a median 1.46 ms later, with p90 of 3.81 ms. Existing requests can keep decoding during this interval. Counting it all as GPU idle time would overstate the throughput opportunity.
+
+### MTP2 decoder experiments
+
+These eight-GPU Green tests used Nano MXFP8, TP4, EP8 for both roles, two continuous decodes and greedy sampling. Each experiment compared 32 episodes in eight alternating ABBA and BAAB blocks, with 24 injected prefill waves per episode. Negative values mean less time. Each row measures a separate change against its own control.
+
+| Change | Full decode span | Mean episode p90 step gap | Mean episode p99 step gap | Prefill service |
+|---|---:|---:|---:|---:|
+| Fuse verification after sampling | −0.91% | −1.44% | −3.06% | +0.80% |
+| Combine four result transfers into one with fused verification enabled | −0.42% | −1.18% | −1.78% | −1.81% |
+| Write draft positions directly with fused verification enabled | −1.49% | −2.04% | −2.98% | +0.10% |
+
+Combining transfers reduced the full decode span in all eight blocks, from 2,351.77 to 2,341.85 ms on average. Having the verifier write draft positions directly saved a second pass and reduced the span in all eight blocks of a separate run, from 2,414.56 to 2,378.54 ms. The two changes have yet to be measured together.
+
+These changes could also help NIXL. The synthetic step gaps measure decoder timing. The live comparison still needs request-level TPOT, TTFT and raw generated tokens per second with the same optimizations available to both systems.
+
 ## Live EP32 with MTP2
 
 **Earlier asymmetric experiment.** Hybrid MoE inference on 64 GB200s, TP4, EP32 for both phases, greedy MTP2, FlashInfer MXFP8 grouped experts, BF16 combine. Green shares 64 GPUs. NIXL splits 32 for prefill and 32 for decode. We ran NIXL first with the original prefill path, then Green with experimental MTP prefill graph replay. This is a development snapshot. The graph optimization was asymmetric, so this run alone cannot establish an architecture advantage.
