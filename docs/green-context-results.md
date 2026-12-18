@@ -143,6 +143,38 @@ The fastest EP8 run at 32 agents used 24 prefill GPUs and 40 decode GPUs. The ot
 
 [Raw rates and all four latency metrics](green-context-native-replay.csv) include the latencies from each historical peak-throughput run.
 
+### Throughput records across EP widths
+
+These are the highest measured rates on live SWE-bench Verified for Nemotron 4 Nano with 64 GB200 GPUs, TP4, greedy MTP2 and MXFP8. Each row uses the latency from the run that set its throughput record. NIXL used EP8 for both phases with the GPU splits above. Green used all 64 GPUs for both phases. All rates count generated tokens at the frontend over 150 seconds.
+
+The two Green columns group runs by decode EP. EP8 decode used EP8 prefill. EP32 decode used EP8 prefill at 32, 200 and 250 agents and EP32 prefill elsewhere.
+
+| Agents | NIXL tokens/s | Green EP32 tokens/s | Green EP8 tokens/s | EP32 gap | EP8 gap |
+|---:|---:|---:|---:|---:|---:|
+| 32 | 6,289 | 5,556 | 6,429 | -11.65% | +2.23% |
+| 64 | 10,740 | 9,521 | 11,756 | -11.36% | +9.45% |
+| 100 | 16,180 | 13,606 | 16,095 | -15.91% | -0.53% |
+| 150 | 20,387 | 18,808 | 20,064 | -7.74% | -1.58% |
+| 200 | 26,216 | 25,048 | 24,612 | -4.46% | -6.12% |
+| 250 | 29,803 | 28,574 | 28,601 | -4.12% | -4.03% |
+
+Green EP8 led on throughput at 32 and 64 agents. Both Green widths trailed the fastest NIXL rate at 100 through 250 agents. **Green’s p90 TPOT was higher than NIXL’s in every row at both widths.** These records span different software revisions, tool timings and generated responses. Use the paired runs above to compare systems on one allocation.
+
+| Agents | Green decode EP | TTFT median / p90 vs NIXL | TPOT median / p90 vs NIXL |
+|---:|---:|---:|---:|
+| 32 | 32 | -7.34% / -13.74% | +8.69% / +13.21% |
+| 32 | 8 | +1.69% / -4.93% | +5.78% / +7.99% |
+| 64 | 32 | -20.47% / -21.38% | +5.77% / +6.03% |
+| 64 | 8 | -4.53% / -5.52% | +2.38% / +5.35% |
+| 100 | 32 | -2.64% / -8.92% | +12.52% / +11.41% |
+| 100 | 8 | -13.75% / -12.54% | +0.49% / +3.63% |
+| 150 | 32 | +10.61% / +11.34% | +14.23% / +6.65% |
+| 150 | 8 | -1.66% / -2.76% | +11.59% / +15.78% |
+| 200 | 32 | -14.72% / -8.96% | +9.81% / +11.01% |
+| 200 | 8 | -14.29% / -20.53% | -2.22% / +6.31% |
+| 250 | 32 | -9.73% / +7.73% | +17.71% / +20.26% |
+| 250 | 8 | -9.66% / -7.53% | +1.80% / +14.89% |
+
 ### What the timing tests showed
 
 In an eight-GPU TP4 EP8 test, reusing each rank's local hidden rows for eligible single prompts reduced mean time from prefill planning through result collection from 42.02 to 37.62 ms (−10.47%). That interval includes the forward pass and MTP work. The KV cache stays on the same GPUs. The injected prompts requested a single output token while long decodes ran alongside them. All 44,592 timed output token IDs matched. Full decode time changed by −0.27% and p90 decode step time by +0.35%. Live EP32 impact remains unverified.
