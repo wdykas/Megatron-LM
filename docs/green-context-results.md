@@ -256,6 +256,21 @@ Combining transfers reduced the full decode span in all eight blocks, from 2,351
 
 We then tested both changes together with sampled targets at temperature 1 and top-p 0.95. Both arms used fused verification and two greedy drafts. Outputs, handoffs and positions matched. The full span fell in seven of eight blocks. The median block change was −0.95%. The change in mean duration was −3.03% (7,285.67 to 7,065.10 ms). Large stalls in both arms made the mean sensitive to two blocks, which changed by −17.89% and +4.62%. All episodes count. Mean episode p90 step gaps fell 1.81%. The two synthetic continuations accepted about 17% of drafts compared with about 85% on live SWE, so these numbers are a weak predictor of the live gain.
 
+### Replaying long SWE histories
+
+We compared all three decoder changes together against stock Green on the same 16 GB200 GPUs. Nano used TP4, EP8 prefill, EP16 decode, MXFP8, two greedy drafts and target sampling at temperature 1 and top-p 0.95. The modified service ran first. Each service replayed the same 5,914 recorded requests, 1,840,923 output tokens and inter-request pauses. We fixed lengths and replayed the original next prompts without executing tools. Generated token IDs could differ.
+
+**TPOT improved while fixed-window throughput fell slightly.** These two cohorts ran through the full 75–225 second window. The arrows show stock → modified. Latencies are in milliseconds.
+
+| Replay workers | Raw generated tokens/s | TTFT median | TTFT p90 | TPOT median | TPOT p90 |
+|---:|---:|---:|---:|---:|---:|
+| 8 | 1,780.59 → 1,774.57 | 60.20 → 59.35 | 88.47 → 88.18 | 1.580 → 1.552 | 1.817 → 1.769 |
+| 16 | 2,436.26 → 2,424.71 | 65.26 → 66.36 | 105.99 → 112.01 | 1.620 → 1.584 | 1.874 → 1.812 |
+
+Only one worker in each cohort remained active at 225 seconds in both runs. The 25-worker cohort finished before 225 seconds in both runs. Across that entire workload, the rate rose 0.62% (4,067.40 → 4,092.53 tokens/s). Median and p90 TTFT went from 73.01 and 109.25 to 72.01 and 109.17 ms. Median and p90 TPOT went from 1.759 and 2.067 to 1.716 and 1.979 ms.
+
+This single paired run isolates a decoder change within Green. It cannot establish a gain over NIXL or predict live agent throughput. The verifier changes can also apply to NIXL.
+
 ### Sending the next graph size earlier
 
 On a steady decode step, each rank already knows how many rows it needs before sampling. We tested sending the request at that point and reading the group maximum at the usual time. Every rank still uses the agreed shape. This lets message delivery overlap the two draft passes.
