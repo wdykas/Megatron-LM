@@ -68,6 +68,21 @@ When NIXL ran first, Green won raw output at both loads and all four latency mea
 
 The best previous NIXL runs with EP32 decode used EP8 prefill and reached 9,810 and 14,865 tokens/s at 64 and 100 agents. Both exceed Green’s best rates in these two pairs. Those earlier runs used different software and agent trajectories and are separate performance targets.
 
+**What changed between the two run orders**
+
+Raw throughput equals the average number of requests generating multiplied by tokens/s per generating request. The latter is a window average and differs from the reciprocal of median TPOT. Positive changes favor Green in the throughput columns.
+
+| First system | Agents | Raw tokens/s change | Mean requests generating change | Tokens/s per generating request, Green / NIXL | Change per generating request |
+|---|---:|---:|---:|---:|---:|
+| Green | 64 | -7.69% | -10.62% | 528.8 / 512.1 | +3.27% |
+| NIXL | 64 | +10.79% | +8.00% | 512.9 / 500.0 | +2.58% |
+| Green | 100 | -6.39% | -10.89% | 492.3 / 468.7 | +5.05% |
+| NIXL | 100 | +1.29% | -3.79% | 480.0 / 455.9 | +5.29% |
+
+In both Green-first tests, about 11% fewer requests were generating at once. Green produced more tokens per generating request per second in all four windows. That advantage could not make up the difference in active requests in the first pair.
+
+At 64 agents in the Green-first run, 24 Green tool calls took over 30 seconds. For five of them, the same command on the same task returned identical output in under 10 seconds during the paired NIXL run. This small matched sample shows that tool time can vary even when the command and output match. The measurements retain all tool waits and every output token in the scoring window.
+
 ### Initial six-load sweep
 
 **17 December 2026.** Both systems used native MTP prefill graph replay on the same 64 GB200 GPUs. This experiment used TP4, EP32 in both phases, greedy MTP2, FlashInfer MXFP8 grouped experts and BF16 combine. NIXL ran first on a 32/32 split. Green shared all 64 GPUs and used gather and broadcast for the prefill scheduling vote. These are experimental builds. The shared source branch does not include every optimization under test.
