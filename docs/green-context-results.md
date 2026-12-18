@@ -32,6 +32,8 @@ Keep the expert-stream router for the next comparison. This was a synthetic test
 
 We ran NIXL first, then Green on the same 64 GB200 GPUs. Both used Nemotron 4 Nano on live SWE-bench Verified with TP4, greedy MTP2, MXFP8, BF16 combine and native MTP replay. Green shared all 64 GPUs across two EP32 decode groups. NIXL allocated 32 GPUs to each phase. Green checked whether the wider decode group was busy before letting a locally idle EP8 prefill group use the full GPU.
 
+Greedy MTP2 describes the two draft tokens. Both systems sampled target tokens at temperature 1 and top-p 0.95. The verifier compared each draft with the sampled target. Even when both systems start with the same tasks, the generated answers and subsequent tool calls can differ.
+
 Each window counts raw generated tokens over 150 seconds. Latencies are in milliseconds. Mean generating is the average number of concurrent requests between first token and completion. The last column counts tool commands stopped after the deadline and grace period. We retained all tool time inside the scoring window.
 
 | Agents | System | Tokens/s | TTFT median / p90 | TPOT median / p90 | Mean generating | Tool ms per start | Stopped tools |
@@ -61,6 +63,8 @@ Positive throughput changes and negative latency changes favor Green. The last c
 | 250 | +18.66% | +38.11% / +61.01% | -14.69% / -11.01% | -11.73% |
 
 Green produced fewer tokens per second at 32 through 150 agents and more at 200 and 250. It remained below the fastest historical NIXL throughput at all six loads. The 250-agent run also spent 457 ms less in tools per start on Green. Tool waits change how often agents send prompts, so this pair alone cannot isolate the benefit of group activity tracking.
+
+At 64 agents Green had lower median and p90 TTFT and TPOT, but averaged 17.1 generating requests against 19.3 for NIXL. Green spent an extra 158 ms in tools per request start. Tool intervals lasting at least 30 seconds accounted for 142 ms of that difference. We counted 21 such intervals on Green and six on NIXL. Only time inside the scoring window contributed.
 
 At 250 agents Green took 58.6 ms longer to return the first token at the median and 207.8 ms longer at p90. For requests in each system’s 45th to 55th percentile of first-token latency, Green averaged 63.7 ms longer from client start to engine submission, 5.8 ms less from submission to the first raw token and 0.8 ms more for delivery. The first interval includes transport, queueing and prompt processing. We have not isolated those costs yet.
 
