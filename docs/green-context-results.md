@@ -130,9 +130,11 @@ Only **32 agents** passed both arms in this initial sweep. Green generated **1.8
 
 Green stopped after 64 agents. NIXL completed all six loads. These NIXL rates are below the historical best at each load. The older runs used different software and live trajectories. They remain throughput targets. Use the same-run measurements above to compare architectures.
 
+The fastest EP8 run at 32 agents used 24 prefill GPUs and 40 decode GPUs. The other NIXL records in this table used 32 GPUs per phase.
+
 | Agents | Initial EP32/32 | Best with EP32 decode (prefill/decode EP) | Best EP8/8 |
 |---:|---:|---:|---:|
-| 32 | 4,509 | 5,622 (8/32) | 6,285 |
+| 32 | 4,509 | 5,622 (8/32) | 6,289 |
 | 64 | 8,164 | 9,810 (8/32) | 10,740 |
 | 100 | 12,341 | 14,865 (8/32) | 16,180 |
 | 150 | 15,355 | 18,593 (32/32) | 20,387 |
