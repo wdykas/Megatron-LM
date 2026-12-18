@@ -68,6 +68,21 @@ At 64 agents Green had lower median and p90 TTFT and TPOT, but averaged 17.1 gen
 
 At 250 agents Green took 58.6 ms longer to return the first token at the median and 207.8 ms longer at p90. For requests in each system’s 45th to 55th percentile of first-token latency, Green averaged 63.7 ms longer from client start to engine submission, 5.8 ms less from submission to the first raw token and 0.8 ms more for delivery. The first interval includes transport, queueing and prompt processing. We have not isolated those costs yet.
 
+### Where the slowest requests waited at 250 agents
+
+In two 64-GPU Nano MTP2 comparisons with TP4, EP8 prefill and EP32 decode, Green spent 84–86% of the time to first token on its slowest requests **before the frontend submitted the prompt**. After routing, Green reached the first raw token sooner on average in both comparisons. The client, HTTP transport, queueing and prompt processing all contribute to the first interval. These clocks cannot separate them.
+
+Each row selects the slowest 10% of requests in that run by TTFT. The four stage columns and total are means in milliseconds for that subset. The p90 column gives the threshold for entering it.
+
+| Run order | System | TTFT p90 | Before submission | Routing | Route to first raw token | Delivery | Mean TTFT in slowest 10% |
+|---|---|---:|---:|---:|---:|---:|---:|
+| NIXL first | Green | 548.5 | 672.9 | 0.5 | 98.0 | 15.0 | 786.4 |
+| NIXL first | NIXL | 340.6 | 338.3 | 0.6 | 238.6 | 12.8 | 590.3 |
+| Green first | Green | 601.5 | 755.0 | 0.6 | 117.0 | 23.4 | 896.0 |
+| Green first | NIXL | 520.8 | 558.6 | 0.6 | 211.2 | 20.9 | 791.3 |
+
+The jobs used different revisions and saw different prompts and tool durations. With all other measured times held fixed, removing the entire route-to-first-raw interval from each Green request would still leave p90 TTFT at 474 ms in the NIXL-first run and 499 ms in the Green-first run. Earlier replies can change subsequent arrivals, so this calculation only illustrates the scale of the delay.
+
 ### Paired checks at 64 and 100 agents
 
 Each pair used one allocation of 64 GB200 GPUs for both systems, with a separate 150-second scoring window per load. Green shared all GPUs. NIXL split them evenly between prefill and decode. Both used TP4, EP32 in both phases, greedy MTP2, native replay, MXFP8 grouped experts and BF16 combine. Live agent responses and tool calls vary between runs. Each comparison below uses the NIXL run from the same allocation.
@@ -268,6 +283,8 @@ We compared all three decoder changes together against stock Green on the same 1
 | 16 | 2,436.26 → 2,424.71 | 65.26 → 66.36 | 105.99 → 112.01 | 1.620 → 1.584 | 1.874 → 1.812 |
 
 Only one worker in each cohort remained active at 225 seconds in both runs. The 25-worker cohort finished before 225 seconds in both runs. Across that entire workload, the rate rose 0.62% (4,067.40 → 4,092.53 tokens/s). Median and p90 TTFT went from 73.01 and 109.25 to 72.01 and 109.17 ms. Median and p90 TPOT went from 1.759 and 2.067 to 1.716 and 1.979 ms.
+
+The modified decoder had emitted 1,736 more tokens by 75 seconds in the 16-worker run. It was four tokens ahead by 225 seconds. The difference of 1,732 fewer tokens during the window accounts for the 0.47% loss. In a separate repeat of the unchanged decoder on the same histories, the 8- and 16-worker window rates differed by 1.18% and 0.45% respectively. Two control runs give a sense of variability but cannot establish a confidence interval.
 
 This single paired run isolates a decoder change within Green. It cannot establish a gain over NIXL or predict live agent throughput. The verifier changes can also apply to NIXL.
 
